@@ -28,7 +28,8 @@ struct SettingsWindowView: View {
         NavigationSplitView {
             List(SectionTab.allCases, selection: $selectedTab) { tab in
                 Label {
-                    Text(tab.rawValue).font(.system(size: 13))
+                    Text(vm.localized(tab.rawValue))
+                        .font(.system(size: 13))
                 } icon: {
                     Image(systemName: tab.icon.0)
                         .font(.system(size: 10, weight: .semibold))
@@ -50,9 +51,19 @@ struct SettingsWindowView: View {
             }
             .formStyle(.grouped)
             .toggleStyle(IndigoSwitchStyle())
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Picker(vm.localized("Language"), selection: $vm.appLanguage) {
+                        Text(vm.localized("中文")).tag("zh-Hans")
+                        Text(vm.localized("English")).tag("en")
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 150)
+                }
+            }
         }
         .tint(MSDesign.indigo)
-        .frame(width: 680, height: 500)
+        .frame(width: 700, height: 540)
         .onAppear {
             vm.refreshPermissions()
             Task { await vm.syncConfigFromBackend() }
@@ -61,47 +72,81 @@ struct SettingsWindowView: View {
 
     private var apiTab: some View {
         Form {
-            Section("Vision Reasoning LLM (OpenAI-Compatible)") {
-                TextField("API Base URL", text: $vm.llmBaseURL)
-                    .font(.system(.body, design: .monospaced))
-                TextField("Vision Model", text: $vm.llmModel)
+            Section(vm.localized("Vision Reasoning LLM (OpenAI-Compatible)")) {
+                HStack {
+                    Button(vm.localized(vm.isImportingCCSwitch ? "Importing…" : "Import from CC Switch")) {
+                        vm.importCCSwitch()
+                    }
+                    .disabled(vm.isImportingCCSwitch || vm.isSavingConfig)
+                    if let message = vm.ccSwitchImportMessage {
+                        Text(vm.localized(message)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Picker(vm.localized("API Format"), selection: $vm.llmAPIFormat) {
+                    Text(vm.localized("Chat Completions")).tag("chat_completions")
+                    Text(vm.localized("Responses")).tag("responses")
+                }
+                .pickerStyle(.segmented)
+                if vm.llmAPIFormat == "chat_completions" {
+                    Picker(vm.localized("Chat API dialect"), selection: $vm.llmDialect) {
+                        Text(vm.localized("Standard OpenAI compatible")).tag("openai")
+                        Text(vm.localized("DeepSeek compatible")).tag("deepseek")
+                        Text(vm.localized("Qwen compatible")).tag("qwen4")
+                    }
+                } else {
+                    Text(vm.localized("API requests use Responses format and ignore Chat Completions dialect options."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                TextField(vm.localized("API Base URL"), text: $vm.llmBaseURL)
                     .font(.system(.body, design: .monospaced))
                 HStack {
+                    TextField(vm.localized("Vision Model"), text: $vm.llmModel)
+                        .font(.system(.body, design: .monospaced))
+                    Menu {
+                        ForEach(vm.suggestedLLMModels, id: \.self) { model in
+                            Button(model) { vm.llmModel = model }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                }
+                HStack {
                     SecureField(
-                        vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
+                        vm.localized(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)"),
                         text: $vm.llmTokenInput
                     )
                     .font(.system(.body, design: .monospaced))
                     if vm.hasSavedLLMToken {
-                        Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                        Button(vm.localized("Clear")) { vm.applyConfig(clearLLMToken: true) }
                     }
                 }
             }
 
-            Section("Speech Recognition") {
-                Picker("Engine", selection: $vm.asrMode) {
-                    Text("Local").tag("local")
-                    Text("Custom API").tag("http")
+            Section(vm.localized("Speech Recognition")) {
+                Picker(vm.localized("Engine"), selection: $vm.asrMode) {
+                    Text(vm.localized("Local")).tag("local")
+                    Text(vm.localized("Custom API")).tag("http")
                 }
                 .pickerStyle(.segmented)
 
                 if vm.asrMode == "local" {
-                    Text("On-device speech recognition — works offline with no API key required.")
+                    Text(vm.localized("On-device speech recognition — works offline with no API key required."))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
-                    TextField("ASR Endpoint", text: $vm.asrEndpoint)
+                    TextField(vm.localized("ASR Endpoint"), text: $vm.asrEndpoint)
                         .font(.system(.body, design: .monospaced))
-                    TextField("ASR Model", text: $vm.asrModel)
+                    TextField(vm.localized("ASR Model"), text: $vm.asrModel)
                         .font(.system(.body, design: .monospaced))
                     HStack {
                         SecureField(
-                            vm.hasSavedASRToken ? "Saved (enter to replace)" : "API Key",
+                            vm.localized(vm.hasSavedASRToken ? "Saved (enter to replace)" : "API Key"),
                             text: $vm.asrTokenInput
                         )
                         .font(.system(.body, design: .monospaced))
                         if vm.hasSavedASRToken {
-                            Button("Clear") { vm.applyConfig(clearASRToken: true) }
+                            Button(vm.localized("Clear")) { vm.applyConfig(clearASRToken: true) }
                         }
                     }
                 }
@@ -110,15 +155,15 @@ struct SettingsWindowView: View {
             Section {
                 HStack {
                     if let banner = vm.configBanner {
-                        Text(banner)
-                            .foregroundStyle(banner.hasPrefix("Saved") ? .green : .red)
+                        Text(vm.localized(banner))
+                            .foregroundStyle(vm.configBannerIsSuccess ? .green : .red)
                     }
                     Spacer()
-                    Button(vm.isSavingConfig ? "Applying…" : "Save & Apply") {
+                    Button(vm.localized(vm.isSavingConfig ? "Applying…" : "Save & Apply")) {
                         vm.applyConfig()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(vm.isSavingConfig)
+                    .disabled(vm.isSavingConfig || vm.isImportingCCSwitch)
                 }
             }
         }
@@ -126,78 +171,81 @@ struct SettingsWindowView: View {
 
     private var generalTab: some View {
         Form {
-            Section("Runtime Connection") {
-                TextField("Backend WebSocket URL", text: $vm.brainWSURL)
+            Section(vm.localized("Runtime Connection")) {
+                TextField(vm.localized("Backend WebSocket URL"), text: $vm.brainWSURL)
                     .font(.system(.body, design: .monospaced))
                 HStack {
-                    Text("Status: \(vm.connection.rawValue.capitalized)")
+                        Text("\(vm.localized("Status: "))\(vm.localized(vm.connection.rawValue.capitalized))")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Reconnect") { vm.bootAndConnect() }
+                    Button(vm.localized("Reconnect")) { vm.bootAndConnect() }
                 }
             }
 
-            Section("Control Target (Desktop & Phone)") {
-                Picker("Target Device", selection: Binding(
+            Section(vm.localized("Control Target (Desktop & Phone)")) {
+                Picker(vm.localized("Target Device"), selection: Binding(
                     get: { vm.deviceTarget },
                     set: { vm.applyDeviceTarget(target: $0) }
                 )) {
-                    Text("macOS Desktop").tag("auto")
-                    Text("Android Phone (ADB)").tag("android")
+                    Text(vm.localized("macOS Desktop")).tag("auto")
+                    Text(vm.localized("Android Phone (ADB)")).tag("android")
                 }
                 .pickerStyle(.segmented)
 
                 if vm.deviceTarget == "android" {
                     HStack {
-                        TextField("ADB Serial (blank = auto first USB/Wi-Fi phone)", text: $vm.adbSerial)
+                        TextField(vm.localized("ADB Serial (blank = auto first USB/Wi-Fi phone)"), text: $vm.adbSerial)
                             .font(.system(.body, design: .monospaced))
                             .onSubmit { vm.applyDeviceTarget() }
-                        Button("Refresh ADB") {
+                        Button(vm.localized("Refresh ADB")) {
                             Task { await vm.syncDeviceFromBackend(scanADB: true) }
                         }
-                        Button("Open Live Phone Mirror") {
+                        Button(vm.localized("Open Live Phone Mirror")) {
                             vm.openPhoneConsole()
                         }
                         .buttonStyle(.borderedProminent)
                     }
                     if !vm.adbDevices.isEmpty {
-                        Text("Detected ADB devices: \(vm.adbDevices.joined(separator: ", "))")
+                        Text("\(vm.localized("Detected ADB devices: "))\(vm.adbDevices.joined(separator: ", "))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Connect an Android phone with USB Debugging enabled (or `adb connect <ip>:5555`). Speak into your Mac mic to control the phone.")
+                        Text(vm.localized("Connect an Android phone with USB Debugging enabled (or `adb connect <ip>:5555`). Speak into your Mac mic to control the phone."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            Section("Behavior") {
-                Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
-                Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
-                Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
+            Section(vm.localized("Behavior")) {
+                Toggle(vm.localized("Allow desktop control (Drive mode)"), isOn: $vm.driveMode)
+                Text(vm.localized("New installs start in Dry Run with voice, microphone, and screen capture paused. Turn these controls on after reviewing the API endpoint and permissions."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle(vm.localized("Route short replies & transcripts to bottom captions"), isOn: $vm.routeRepliesToCaptions)
+                Toggle(vm.localized("Let model see MiniSkydive's own windows"), isOn: $vm.letModelSeeOwnWindow)
             }
         }
     }
 
     private var permissionsTab: some View {
         Form {
-            Section("macOS Privacy & Security") {
+            Section(vm.localized("macOS Privacy & Security")) {
                 permissionRow(
-                    title: "Screen Recording",
-                    detail: "Required for live vision context and proactive screen watch.",
+                    title: vm.localized("Screen Recording"),
+                    detail: vm.localized("Required for live vision context and proactive screen watch."),
                     granted: vm.hasScreenPermission,
                     action: { vm.requestScreenPermission() }
                 )
                 permissionRow(
-                    title: "Accessibility",
-                    detail: "Required to click, type, scroll, and execute shortcuts on macOS.",
+                    title: vm.localized("Accessibility"),
+                    detail: vm.localized("Required to click, type, scroll, and execute shortcuts on macOS."),
                     granted: vm.hasAccessibilityPermission,
                     action: { vm.requestAccessibilityPermission() }
                 )
                 permissionRow(
-                    title: "Microphone",
-                    detail: "Required for 7×24 real-time streaming voice input.",
+                    title: vm.localized("Microphone"),
+                    detail: vm.localized("Required for 7×24 real-time streaming voice input."),
                     granted: vm.hasMicPermission,
                     action: { vm.requestMicPermission() }
                 )
@@ -205,14 +253,14 @@ struct SettingsWindowView: View {
 
             Section {
                 HStack(spacing: 12) {
-                    Button("Refresh Status") {
+                    Button(vm.localized("Refresh Status")) {
                         vm.refreshPermissions()
                     }
-                    Button("Relaunch App") {
+                    Button(vm.localized("Relaunch App")) {
                         vm.relaunchApp()
                     }
                 }
-                Text("Tip: After replacing MiniSkydive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select MiniSkydive, click '−' to remove it, then '+' to re-add it.")
+                Text(vm.localized("Tip: After replacing MiniSkydive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select MiniSkydive, click '−' to remove it, then '+' to re-add it."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -227,10 +275,10 @@ struct SettingsWindowView: View {
             }
             Spacer()
             if granted {
-                Label("Granted", systemImage: "checkmark.circle.fill")
+                Label(vm.localized("Granted"), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             } else {
-                Button("Grant…", action: action)
+                Button(vm.localized("Grant…"), action: action)
                     .buttonStyle(.borderedProminent)
             }
         }
@@ -238,12 +286,12 @@ struct SettingsWindowView: View {
 
     private var shortcutsTab: some View {
         Form {
-            Section("Global Shortcuts") {
-                shortcutRow("⌃Space", "Mute / resume 7×24 live voice listening")
-                shortcutRow("⌥Space", "Show or hide the Floating Companion Bar")
-                shortcutRow("⌥D", "Toggle interactive Metal screen drawing mode")
-                shortcutRow("Esc", "Clear screen ink / stop the current task")
-                shortcutRow("Esc × 2", "Pause 7×24 voice & screen watch immediately")
+            Section(vm.localized("Global Shortcuts")) {
+                shortcutRow("⌃Space", vm.localized("Mute / resume 7×24 live voice listening"))
+                shortcutRow("⌥Space", vm.localized("Show or hide the Floating Companion Bar"))
+                shortcutRow("⌥D", vm.localized("Toggle interactive Metal screen drawing mode"))
+                shortcutRow("Esc", vm.localized("Clear screen ink / stop the current task"))
+                shortcutRow("Esc × 2", vm.localized("Pause 7×24 voice & screen watch immediately"))
             }
         }
     }

@@ -212,7 +212,12 @@ cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "runtime\bootstrap.ps1"
 )
-start "MiniSkydive-Brain-Phone" /min ".venv\Scripts\python.exe" -m skydive_agent.cli serve --config config.toml --target android --live --port 8790
+".venv\Scripts\python.exe" -c "import json,sys,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8790/health',timeout=2)); sys.exit(0 if d.get('runtime_id')=='mini-skydive-hatimwen' else 2)" >nul 2>nul
+if errorlevel 2 (
+    echo [ERR] Port 8790 is serving a different runtime. Stop it or configure a different PORT_BRAIN.
+    exit /b 1
+)
+if errorlevel 1 start "MiniSkydive-Brain-Phone" /min ".venv\Scripts\python.exe" -m skydive_agent.cli serve --config config.toml --target android --live --port 8790
 timeout /t 2 /nobreak >nul
 start "" "http://127.0.0.1:8790/phone"
 ".venv\Scripts\pythonw.exe" windows\miniskydive_win.py --url ws://127.0.0.1:8790/v1/session

@@ -10,26 +10,29 @@ from typing import Any
 
 
 def _default_user_data_dir() -> Path:
+    if override := os.environ.get("SKYDIVE_SUPPORT_DIR"):
+        return Path(override).expanduser()
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "Skydive-Agent"
+        return Path.home() / "Library" / "Application Support" / "MiniSkydive-Hatimwen"
     if sys.platform == "win32":
         local_appdata = os.environ.get("LOCALAPPDATA")
         base = Path(local_appdata) if local_appdata else (Path.home() / "AppData" / "Local")
         return base / "MiniSkydive"
-    return Path.home() / ".local" / "share" / "skydive-agent"
+    return Path.home() / ".local" / "share" / "miniskydive-hatimwen"
 
 
 @dataclass
 class ServerConfig:
     host: str = "127.0.0.1"
-    port: int = 8790
+    port: int = 18879
 
 
 @dataclass
 class LLMConfig:
-    dialect: str = "deepseek"  # OpenAI-compatible wire dialect ("deepseek" | "qwen4")
+    api_format: str = "chat_completions"  # "chat_completions" | "responses"
+    dialect: str = "openai"  # chat completions wire dialect ("openai" | "deepseek" | "qwen4")
     base_url: str = "http://127.0.0.1:8000/v1"
-    model: str = "your-vision-model"
+    model: str = "gpt-6.1-terra"
     api_key_env: str = "SKYDIVE_API_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
@@ -218,6 +221,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.server.port = int(v)
     if v := os.environ.get("SKYDIVE_DS_DIALECT"):
         cfg.llm.dialect = v
+    if v := os.environ.get("SKYDIVE_API_FORMAT"):
+        candidate = v.strip().lower()
+        if candidate in {"chat_completions", "responses"}:
+            cfg.llm.api_format = candidate
+    if v := os.environ.get("SKYDIVE_API_DIALECT"):
+        candidate = v.strip().lower()
+        if candidate in {"deepseek", "qwen4", "openai"}:
+            cfg.llm.dialect = candidate
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):
         cfg.llm.base_url = v.rstrip("/")
     if v := (os.environ.get("SKYDIVE_MODEL") or os.environ.get("SKYDIVE_DS_LLM_MODEL")):
@@ -249,6 +260,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         or os.environ.get("SKYDIVE_DS_ASR_API_KEY")
     ):
         cfg.asr.api_key_value = v
+    if runs_dir := os.environ.get("SKYDIVE_RUNS_DIR"):
+        cfg.context.runs_dir = str(Path(runs_dir).expanduser())
     if v := os.environ.get("SKYDIVE_DS_DRY_RUN"):
         cfg.agent.dry_run = v.lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_TARGET") or os.environ.get("SKYDIVE_DEVICE_TARGET")):

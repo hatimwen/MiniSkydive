@@ -99,7 +99,7 @@ def list_input_devices() -> list[str]:
         return []
 
 
-async def run_voice_client(ws_url: str = "ws://127.0.0.1:8790/v1/stream", *, wav_path: str | None = None, device: int | str | None = None, realtime: bool = True) -> None:
+async def run_voice_client(ws_url: str = "ws://127.0.0.1:18879/v1/stream", *, wav_path: str | None = None, device: int | str | None = None, realtime: bool = True) -> None:
     async with websockets.connect(ws_url, max_size=16 * 1024 * 1024) as ws:
         async def recv() -> None:
             async for raw in ws:

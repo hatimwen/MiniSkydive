@@ -284,6 +284,7 @@ class SkyDiveRuntime:
             "tasks_processed": self._tasks_processed,
             "has_frame": self._latest_frame is not None,
             "frame_seq": self._frame_seq,
+            "api_format": self.cfg.llm.api_format,
             "dialect": self.cfg.llm.dialect,
             "model": self.cfg.llm.model,
             "llm_base_url": self.cfg.llm.base_url,
@@ -791,6 +792,16 @@ class SkyDiveRuntime:
             self._live_stream_notes = self._live_stream_notes[-8:]
         if updated:
             self._live_stream_event.set()
+
+    def clear_live_stream_state(self) -> None:
+        """Drop buffered audio-driven context after the client explicitly pauses capture."""
+        self._pending_partial_text = None
+        self._early_instant_history.clear()
+        self._live_stream_notes.clear()
+        self._live_stream_frames.clear()
+        self._live_stream_event.clear()
+        self._live_speech_event.clear()
+        self._resume_event.set()
 
     async def submit_screen_watch(
         self,

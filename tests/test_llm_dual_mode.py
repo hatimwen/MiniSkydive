@@ -37,6 +37,24 @@ def test_qwen4_and_deepseek_dialects_toggle_thinking_correctly():
     }
 
 
+def test_generic_openai_chat_format_omits_provider_specific_fields():
+    llm = UnifiedDualModeLLM(LLMConfig(dialect="openai", api_format="chat_completions"))
+    fast = llm.build_fast_action_payload([{"role": "user", "content": "hello"}])
+    reflect = llm.build_low_reflect_payload([{"role": "user", "content": "verify"}])
+    assert "chat_template_kwargs" not in fast
+    assert "chat_template_kwargs" not in reflect
+    assert "reasoning_effort" not in reflect
+    assert reflect["response_format"] == {"type": "json_object"}
+
+
+def test_default_config_uses_generic_openai_chat_dialect():
+    cfg = LLMConfig()
+    llm = UnifiedDualModeLLM(cfg)
+    payload = llm.build_fast_action_payload([{"role": "user", "content": "hello"}])
+    assert cfg.dialect == "openai"
+    assert "chat_template_kwargs" not in payload
+
+
 def test_sse_stream_and_low_reflection_mock_transport():
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode())
@@ -103,3 +121,111 @@ def test_fast_stream_raises_on_error_after_partial_action():
                 await anext(stream)
 
     asyncio.run(run())
+
+
+def test_responses_payload_converts_text_and_image_parts_and_normalizes_result():
+    llm = UnifiedDualModeLLM(LLMConfig(api_format="responses", model="gpt-6.1-terra"))
+    messages = [
+        {"role": "system", "content": "Act safely"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Inspect this image"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}},
+        ]},
+    ]
+    fast = llm._responses_fast_payload(messages)
+    assert llm._endpoint() == "http://127.0.0.1:8000/v1/responses"
+    assert "messages" not in fast
+    assert fast["input"][1]["content"] == [
+        {"type": "input_text", "text": "Inspect this image"},
+        {"type": "input_image", "image_url": "data:image/jpeg;base64,abc", "detail": "auto"},
+    ]
+    with_assistant = llm._responses_input([
+        {"role": "assistant", "content": "click 10 20"},
+        {"role": "user", "content": "next"},
+    ])
+    assert with_assistant[0]["content"] == [{"type": "output_text", "text": "click 10 20"}]
+    reflect = llm._responses_reflect_payload(messages)
+    assert reflect["reasoning"]["effort"] == "low"
+    assert reflect["text"]["format"] == {"type": "json_object"}
+    content, reasoning = llm._responses_result({"output": [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Checked"}]},
+        {"type": "message", "content": [{"type": "output_text", "text": '{"ok":true}'}]},
+    ]})
+    assert content == '{"ok":true}'
+    assert reasoning == "Checked"
+
+
+def test_responses_stream_and_reflection_mock_transport():
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/v1/responses"
+        body = json.loads(req.content.decode())
+        seen.append(body)
+        if body["stream"]:
+            sse = (
+                'data: {"type":"response.output_text.delta","delta":"click 400 300\\n"}\n\n'
+                'data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":8,"input_tokens_details":{"cached_tokens":40}}}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, content=sse.encode(), headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": '{"task_completed":true,"should_continue":false,"next_action_plan":""}'}]}],
+            "usage": {"input_tokens": 100, "output_tokens": 12, "input_tokens_details": {"cached_tokens": 40}},
+        })
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(LLMConfig(api_format="responses", base_url="https://mock.example/v1", api_key_value="test-key"), http_client=http)
+            messages = [{"role": "user", "content": [{"type": "text", "text": "Click"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]}]
+            chunks = [chunk async for chunk in llm.stream_fast_action(messages)]
+            fast_usage = dict(llm.last_usage)
+            reflect = await llm.reflect_low_thinking(messages)
+            return "".join(chunks), fast_usage, reflect, seen
+
+    action, fast_usage, reflect, requests = asyncio.run(run())
+    assert action == "click 400 300\n"
+    assert fast_usage["prompt_tokens"] == 100
+    assert fast_usage["prompt_tokens_details"]["cached_tokens"] == 40
+    assert reflect.content.startswith('{"task_completed":true')
+    assert reflect.usage["completion_tokens"] == 12
+    assert all("input" in req and "messages" not in req for req in requests)
+    assert all(req["input"][0]["content"][1]["type"] == "input_image" for req in requests)
+
+
+def test_responses_errors_are_reported_and_incomplete_outputs_not_used():
+    with pytest.raises(RuntimeError, match="max_output_tokens"):
+        UnifiedDualModeLLM._responses_result({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+        })
+
+
+def test_responses_stream_requires_complete_terminal_event():
+    def run_stream(sse: str):
+        async def handler(request: httpx.Request):
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                llm = UnifiedDualModeLLM(LLMConfig(api_format="responses"), http_client=http)
+                return [part async for part in llm.stream_fast_action([{"role": "user", "content": "go"}])]
+
+        return asyncio.run(run())
+
+    with pytest.raises(RuntimeError, match="without response.completed"):
+        run_stream('data: {"type":"response.output_text.delta","delta":"click 1 2\\n"}\n\n')
+    with pytest.raises(RuntimeError, match="incomplete"):
+        run_stream(
+            'data: {"type":"response.output_text.delta","delta":"click 1 2\\n"}\n\n'
+            'data: {"type":"response.incomplete","response":{"status":"incomplete"}}\n\n'
+        )
+    with pytest.raises(RuntimeError, match="Malformed Responses API stream"):
+        run_stream('data: {broken}\n\n')
+
+
+def test_responses_reflection_payload_omits_optional_summary_auto():
+    payload = UnifiedDualModeLLM(LLMConfig(api_format="responses"))._responses_reflect_payload(
+        [{"role": "user", "content": "verify"}]
+    )
+    assert payload["reasoning"] == {"effort": "low"}

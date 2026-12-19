@@ -1,68 +1,96 @@
 import Foundation
-import MiniSkydiveKit
+import Security
+import CryptoKit
 
-/// Local user-private (`chmod 0600`) credential store for Vision LLM and ASR API keys.
-///
-/// Uses `~/Library/Application Support/Skydive-Agent/credentials.json` instead of the legacy
-/// macOS Login Keychain ACL so ad-hoc / open-source builds never trigger repeated
-/// "MiniSkydive wants to access your keychain" password dialogs across updates.
+/// Stores API tokens in the current user's macOS Keychain.
 enum KeychainStore {
-    private static let lock = NSLock()
+    private static let service = "ai.hatimwen.miniskydive"
 
-    private static var storeURL: URL {
-        BrainLauncher.supportDirectoryURL.appendingPathComponent("credentials.json")
+    static func account(_ baseAccount: String, endpoint: String) -> String {
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalEndpoint: String
+        if let components = URLComponents(string: trimmedEndpoint),
+           let scheme = components.scheme?.lowercased(),
+           let host = components.host?.lowercased() {
+            var canonical = URLComponents()
+            canonical.scheme = scheme
+            canonical.host = host
+            canonical.port = components.port
+            let normalizedPath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            canonical.path = normalizedPath.isEmpty ? "" : "/" + normalizedPath
+            canonicalEndpoint = canonical.string ?? trimmedEndpoint
+        } else {
+            canonicalEndpoint = trimmedEndpoint
+        }
+        let digest = SHA256.hash(data: Data(canonicalEndpoint.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return "\(baseAccount).\(digest)"
     }
 
-    static func save(account: String, secret: String) {
+    static func save(account: String, secret: String) throws {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            delete(account: account)
+            try delete(account: account)
             return
         }
-        lock.lock()
-        defer { lock.unlock() }
-        var dict = readMapLocked()
-        dict[account] = trimmed
-        writeMapLocked(dict)
-    }
 
-    static func load(account: String) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let val = readMapLocked()[account]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !val.isEmpty else {
-            return nil
+        let query = baseQuery(account: account)
+        let data = Data(trimmed.utf8)
+        let updateStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        switch updateStatus {
+        case errSecSuccess:
+            return
+        case errSecItemNotFound:
+            var insert = query
+            insert[kSecValueData as String] = data
+            insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let insertStatus = SecItemAdd(insert as CFDictionary, nil)
+            if insertStatus == errSecSuccess { return }
+            if insertStatus == errSecDuplicateItem {
+                let retryStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+                guard retryStatus == errSecSuccess else { throw KeychainError(status: retryStatus) }
+                return
+            }
+            throw KeychainError(status: insertStatus)
+        default:
+            throw KeychainError(status: updateStatus)
         }
-        return val
     }
 
-    static func delete(account: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        var dict = readMapLocked()
-        guard dict.removeValue(forKey: account) != nil else { return }
-        writeMapLocked(dict)
+    static func load(account: String) throws -> String? {
+        var query = baseQuery(account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        return try decodeKeychainItem(status: status, result: result)
     }
 
-    private static func readMapLocked() -> [String: String] {
-        guard let data = try? Data(contentsOf: storeURL),
-              let obj = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
+    private static func decodeKeychainItem(status: OSStatus, result: CFTypeRef?) throws -> String? {
+        guard status == errSecSuccess, let data = result as? Data,
+              let secret = String(data: data, encoding: .utf8), !secret.isEmpty else {
+            throw KeychainError(status: status)
         }
-        return obj
+        return secret
     }
 
-    private static func writeMapLocked(_ dict: [String: String]) {
-        let fm = FileManager.default
-        let dir = BrainLauncher.supportDirectoryURL
-        do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-            let data = try JSONEncoder().encode(dict)
-            try data.write(to: storeURL, options: [.atomic])
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
-        } catch {
-            NSLog("MiniSkydive: Failed to persist credentials: %@", error.localizedDescription)
-        }
+    static func delete(account: String) throws {
+        let status = SecItemDelete(baseQuery(account: account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError(status: status) }
+    }
+
+    private static func baseQuery(account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    struct KeychainError: LocalizedError {
+        let status: OSStatus
+        var errorDescription: String? { "Keychain operation failed (status \(status))." }
     }
 }

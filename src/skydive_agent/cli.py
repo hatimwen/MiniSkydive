@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> None:
     a.add_argument("--language", default="zh")
 
     m = sub.add_parser("mic", help="Stream local microphone or WAV to Skydive-Agent WS")
-    m.add_argument("--url", default="ws://127.0.0.1:8790/v1/stream")
+    m.add_argument("--url", default="ws://127.0.0.1:18879/v1/stream")
     m.add_argument("--wav")
     m.add_argument("--device")
     m.add_argument("--fast", action="store_true")

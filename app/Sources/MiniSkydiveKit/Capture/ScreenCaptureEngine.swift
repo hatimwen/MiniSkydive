@@ -156,6 +156,9 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     public private(set) var activeDisplayId: CGDirectDisplayID = CGMainDisplayID()
     public private(set) var isCapturing: Bool = false
     public private(set) var permissionDenied: Bool = false
+    private let captureTransitionLock = NSLock()
+    private var captureGeneration: UInt64 = 0
+    private var captureTransition: Task<Void, Never>?
 
     private let sampleQueue = DispatchQueue(label: "ai.miniskydive.capture", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -210,13 +213,56 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         return CGMainDisplayID()
     }
 
+    @discardableResult
+    private func enqueueCaptureTransition(_ operation: @escaping () async -> Void) -> Task<Void, Never> {
+        captureTransitionLock.lock()
+        let previous = captureTransition
+        let task = Task {
+            await previous?.value
+            await operation()
+        }
+        captureTransition = task
+        captureTransitionLock.unlock()
+        return task
+    }
+
+    private func nextCaptureGeneration() -> UInt64 {
+        captureTransitionLock.lock()
+        captureGeneration &+= 1
+        let generation = captureGeneration
+        captureTransitionLock.unlock()
+        return generation
+    }
+
+    private var currentCaptureGeneration: UInt64 {
+        captureTransitionLock.lock()
+        defer { captureTransitionLock.unlock() }
+        return captureGeneration
+    }
+
+    private func isCurrentCaptureGeneration(_ value: UInt64) -> Bool {
+        captureTransitionLock.lock()
+        defer { captureTransitionLock.unlock() }
+        return captureGeneration == value
+    }
+
     public func start(includeOwnWindows: Bool = false) async {
+        let generation = nextCaptureGeneration()
+        await enqueueCaptureTransition { [weak self] in
+            guard let self, self.isCurrentCaptureGeneration(generation) else { return }
+            await self.startCaptureNow(includeOwnWindows: includeOwnWindows, generation: generation)
+        }.value
+    }
+
+    private func startCaptureNow(includeOwnWindows: Bool, generation: UInt64) async {
         self.includeOwnWindows = includeOwnWindows
-        await stop()
+        await stopCaptureNow()
+        guard isCurrentCaptureGeneration(generation) else { return }
 
         let preferredId = await MainActor.run { Self.preferredActiveDisplayID() }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard isCurrentCaptureGeneration(generation) else { return }
             let mainId = CGMainDisplayID()
             guard let display = content.displays.first(where: { $0.displayID == preferredId })
                 ?? content.displays.first(where: { $0.displayID == mainId })
@@ -252,6 +298,10 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
             try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
             try await scStream.startCapture()
+            guard isCurrentCaptureGeneration(generation) else {
+                try? await scStream.stopCapture()
+                return
+            }
             self.stream = scStream
             self.currentFilter = filter
             self.currentConfiguration = cfg
@@ -268,6 +318,13 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     }
 
     public func stop() async {
+        _ = nextCaptureGeneration()
+        await enqueueCaptureTransition { [weak self] in
+            await self?.stopCaptureNow()
+        }.value
+    }
+
+    private func stopCaptureNow() async {
         isCapturing = false
         guard let existing = stream else { return }
         stream = nil
@@ -288,19 +345,26 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     /// The streaming path is throttled and change-gated (and may not emit at all while a frozen frame is
     /// static), which can leave post-action verification with a stale pre-action frame. This pull path
     /// always captures the current display so the runtime can confirm an action's real visual result.
-    public func captureFreshFrame() async -> (Data, CapturedFrameMeta)? {
+    public func captureFreshFrame(allowCapture: @escaping () -> Bool = { true }) async -> (Data, CapturedFrameMeta)? {
+        guard allowCapture() else { return nil }
+        var generation = currentCaptureGeneration
         let preferredId = await MainActor.run { Self.preferredActiveDisplayID() }
+        guard allowCapture() else { return nil }
         if !isCapturing || preferredId != activeDisplayId {
             await start(includeOwnWindows: includeOwnWindows)
+            generation = currentCaptureGeneration
         }
+        guard allowCapture(), isCurrentCaptureGeneration(generation), isCapturing else { return nil }
         guard let filter = currentFilter, let cfg = currentConfiguration else { return nil }
         let image: CGImage
         do {
             image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
         } catch {
+            guard allowCapture(), isCurrentCaptureGeneration(generation) else { return nil }
             onError?("On-demand screen capture failed: \(error.localizedDescription)")
             return nil
         }
+        guard allowCapture(), isCurrentCaptureGeneration(generation), isCapturing else { return nil }
         let w = image.width
         let h = image.height
         guard w > 0, h > 0, let jpegData = Self.encodeJPEG(image, quality: jpegQuality) else { return nil }

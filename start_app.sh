@@ -12,8 +12,9 @@ if [ -f "$ROOT/.env.local" ]; then
 fi
 
 APP="$ROOT/app/build/MiniSkydive.app"
-LOG_DIR="$HOME/Library/Logs/Skydive-Agent"
+LOG_DIR="$HOME/Library/Logs/MiniSkydive-Hatimwen"
 LOG_FILE="$LOG_DIR/brain.log"
+PID_FILE="$LOG_DIR/brain.pid"
 CONFIG_FILE="${SKYDIVE_CONFIG_FILE:-$ROOT/config.toml}"
 
 REMOTE_SSH_TARGET="${REMOTE_SSH_TARGET:-}"
@@ -22,7 +23,7 @@ SKIP_TUNNEL="${SKIP_TUNNEL:-0}"
 
 PORT_LLM="${PORT_LLM:-8002}"
 PORT_ASR="${PORT_ASR:-8001}"
-PORT_BRAIN="${PORT_BRAIN:-8790}"
+PORT_BRAIN="${PORT_BRAIN:-18879}"
 LLM_URL="${SKYDIVE_API_BASE_URL:-${SKYDIVE_DS_LLM_BASE_URL:-http://127.0.0.1:${PORT_LLM}/v1}}"
 ASR_URL="${SKYDIVE_ASR_URL:-${SKYDIVE_DS_ASR_ENDPOINT:-http://127.0.0.1:${PORT_ASR}/v1/audio/transcriptions}}"
 
@@ -43,10 +44,6 @@ ensure_remote_tunnel() {
   fi
   echo "[..] Connecting SSH tunnel to ${REMOTE_SSH_TARGET} (port ${REMOTE_SSH_PORT})..."
   echo "     Forwarding 8000 (vLLM) + 8002 (Session Image-Dedup) + ${PORT_ASR} (ASR)"
-  pkill -f "127.0.0.1:8000:127.0.0.1:8000" 2>/dev/null || true
-  pkill -f "127.0.0.1:8002:127.0.0.1:8002" 2>/dev/null || true
-  pkill -f "127.0.0.1:${PORT_ASR}:127.0.0.1:8001" 2>/dev/null || true
-
   if ssh -fN -p "${REMOTE_SSH_PORT}" \
     -o ConnectTimeout=8 \
     -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
@@ -103,9 +100,14 @@ check_services() {
 
 ensure_brain() {
   ensure_installed
-  if curl -sS --max-time 2 "http://127.0.0.1:${PORT_BRAIN}/health" >/dev/null 2>&1; then
-    echo "[OK] SkyDive brain already running on http://127.0.0.1:${PORT_BRAIN}"
-    return 0
+  local health_json="$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT_BRAIN}/health" 2>/dev/null || true)"
+  if [ -n "$health_json" ]; then
+    if "$ROOT/.venv/bin/python" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("runtime_id")=="mini-skydive-hatimwen" else 1)' <<<"$health_json"; then
+      echo "[OK] MiniSkydive engine already running on http://127.0.0.1:${PORT_BRAIN}"
+      return 0
+    fi
+    echo "[ERR] Port ${PORT_BRAIN} is responding with another runtime. Stop that service or choose a different PORT_BRAIN." >&2
+    return 1
   fi
   mkdir -p "$LOG_DIR"
   echo "[..] Starting SkyDive brain on 127.0.0.1:${PORT_BRAIN} (log: ${LOG_FILE})..."
@@ -115,6 +117,8 @@ ensure_brain() {
       --config "$CONFIG_FILE" \
       --host 127.0.0.1 --port "${PORT_BRAIN}" \
       >"$LOG_FILE" 2>&1 </dev/null &
+    printf '%s\n' "$!" > "$PID_FILE"
+    chmod 600 "$PID_FILE"
   )
   for _ in $(seq 1 30); do
     if curl -sS --max-time 1 "http://127.0.0.1:${PORT_BRAIN}/health" >/dev/null 2>&1; then
@@ -139,9 +143,6 @@ case "$MODE" in
       "$ROOT/app/scripts/bundle.sh"
     fi
     ensure_brain
-    pkill -x MiniSkydive 2>/dev/null || true
-    pkill -x Skydive-Agent 2>/dev/null || true
-    sleep 0.3
     echo "[OK] Launching MiniSkydive.app..."
     open "$APP"
     ;;
@@ -157,17 +158,29 @@ case "$MODE" in
     check_services
     ;;
   stop)
-    pkill -x MiniSkydive 2>/dev/null || true
-    pkill -x Skydive-Agent 2>/dev/null || true
-    pkill -f "skydive_agent\.cli serve|skydive-agent serve" 2>/dev/null || true
-    if [ "${2:-}" = "--all" ]; then
-      pkill -f "127.0.0.1:8000:127.0.0.1:8000" 2>/dev/null || true
-      pkill -f "127.0.0.1:8002:127.0.0.1:8002" 2>/dev/null || true
-      pkill -f "127.0.0.1:${PORT_ASR}:127.0.0.1:8001" 2>/dev/null || true
-      echo "[OK] Stopped MiniSkydive.app, brain, and SSH tunnel."
+    osascript -e 'tell application id "ai.hatimwen.miniskydive" to quit' >/dev/null 2>&1 || true
+    if [ -f "$PID_FILE" ]; then
+      brain_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+      if [[ "$brain_pid" =~ ^[0-9]+$ ]]; then
+        brain_command="$(ps -p "$brain_pid" -o command= 2>/dev/null || true)"
+        if [[ "$brain_command" == *"$ROOT/.venv/bin/skydive-agent"* \
+           && "$brain_command" == *"--config $CONFIG_FILE"* \
+           && "$brain_command" == *"--port $PORT_BRAIN"* ]]; then
+          kill -TERM "$brain_pid" 2>/dev/null || true
+          echo "[OK] Asked this MiniSkydive backend (PID $brain_pid) to stop."
+        elif [ -z "$brain_command" ]; then
+          echo "[OK] Removed a stale MiniSkydive backend PID."
+        else
+          echo "[WARN] Saved PID now belongs to another command. Left it running."
+        fi
+      else
+        echo "[WARN] Saved MiniSkydive backend PID is invalid. Left other processes untouched."
+      fi
+      rm -f "$PID_FILE"
     else
-      echo "[OK] Stopped MiniSkydive.app and brain (run '$0 stop --all' to also close SSH tunnel)."
+      echo "[OK] No backend PID owned by this launcher was recorded."
     fi
+    echo "[OK] Asked MiniSkydive Hatimwen to quit. SSH tunnels are left running."
     ;;
   doctor)
     ensure_installed
@@ -185,7 +198,7 @@ print('macOS perms:', check_macos_permissions())
 "
     ;;
   *)
-    echo "Usage: $0 [app|brain|tunnel|stop [--all]|doctor]"
+    echo "Usage: $0 [app|brain|tunnel|stop|doctor]"
     exit 2
     ;;
 esac

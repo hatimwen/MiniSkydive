@@ -169,27 +169,127 @@ class UnifiedDualModeLLM:
         return headers
 
     def _endpoint(self) -> str:
-        return f"{self.cfg.base_url.rstrip('/')}/chat/completions"
+        route = "responses" if self.cfg.api_format == "responses" else "chat/completions"
+        return f"{self.cfg.base_url.rstrip('/')}/{route}"
+
+    @staticmethod
+    def _responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Convert the agent's Chat Completions messages to Responses input items."""
+        items: list[dict[str, Any]] = []
+        for message in messages:
+            role = str(message.get("role") or "user")
+            text_type = "output_text" if role == "assistant" else "input_text"
+            content = message.get("content", "")
+            if isinstance(content, str):
+                parts: list[dict[str, Any]] = [{"type": text_type, "text": content}]
+            elif isinstance(content, list):
+                parts = []
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") in {"text", "input_text"}:
+                        parts.append({"type": text_type, "text": str(part.get("text") or "")})
+                    elif part.get("type") in {"image_url", "input_image"}:
+                        image = part.get("image_url")
+                        url = image.get("url") if isinstance(image, dict) else part.get("image_url")
+                        if isinstance(url, str) and url:
+                            parts.append({"type": "input_image", "image_url": url, "detail": "auto"})
+            else:
+                parts = [{"type": "input_text", "text": str(content)}]
+            if parts:
+                items.append({"role": role, "content": parts})
+        return items
+
+    def _responses_fast_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "model": self.cfg.model,
+            "input": self._responses_input(messages),
+            "stream": True,
+            "store": False,
+            "max_output_tokens": self.cfg.action_max_tokens,
+        }
+
+    def _responses_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "model": self.cfg.model,
+            "input": self._responses_input(messages),
+            "stream": False,
+            "store": False,
+            "max_output_tokens": self.cfg.reflect_max_tokens,
+            "reasoning": {"effort": self.cfg.reflect_reasoning_effort},
+            "text": {"format": {"type": "json_object"}},
+        }
+
+    @staticmethod
+    def _responses_usage(usage: Any) -> dict[str, Any]:
+        if not isinstance(usage, dict):
+            return {}
+        # Keep the names consumed by SharedKVCacheMemory32K while retaining
+        # the provider's original fields for diagnostics.
+        normalized = dict(usage)
+        if isinstance(usage.get("input_tokens"), int):
+            normalized.setdefault("prompt_tokens", usage["input_tokens"])
+        if isinstance(usage.get("output_tokens"), int):
+            normalized.setdefault("completion_tokens", usage["output_tokens"])
+        details = usage.get("input_tokens_details")
+        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+            normalized.setdefault("prompt_tokens_details", {"cached_tokens": details["cached_tokens"]})
+        return normalized
+
+    @staticmethod
+    def _responses_result(data: dict[str, Any]) -> tuple[str, str]:
+        status = data.get("status")
+        if status in {"failed", "incomplete"}:
+            detail = data.get("error") or data.get("incomplete_details") or {}
+            code = detail.get("code") if isinstance(detail, dict) else None
+            reason = detail.get("reason") if isinstance(detail, dict) else None
+            message = detail.get("message") if isinstance(detail, dict) else None
+            reason = code or reason or message or status
+            raise RuntimeError(f"Responses request {status}: {reason}")
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        for item in data.get("output") or []:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            for part in item.get("content") or item.get("summary") or []:
+                if not isinstance(part, dict):
+                    continue
+                value = part.get("text")
+                if isinstance(value, str):
+                    if item_type == "reasoning" or part.get("type") == "reasoning_text":
+                        reasoning_parts.append(value)
+                    elif part.get("type") in {"output_text", "text"}:
+                        text_parts.append(value)
+        return str(data.get("output_text") or "".join(text_parts)).strip(), "".join(reasoning_parts).strip()
 
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        template_kwargs: dict[str, Any] = {"enable_thinking": False}
-        if self.cfg.dialect.lower() == "deepseek":
+        dialect = self.cfg.dialect.lower()
+        template_kwargs: dict[str, Any] = {}
+        if dialect in {"deepseek", "qwen4"}:
+            template_kwargs["enable_thinking"] = False
+        if dialect == "deepseek":
             template_kwargs["thinking_mode"] = "chat"
-        return {
+        payload = {
             "model": self.cfg.model,
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": self.cfg.action_max_tokens,
             "temperature": 0.1,
-            "chat_template_kwargs": template_kwargs,
         }
+        if dialect in {"deepseek", "qwen4"}:
+            payload["chat_template_kwargs"] = template_kwargs
+        return payload
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        template_kwargs: dict[str, Any] = {
-            "enable_thinking": True,
-            "reasoning_effort": self.cfg.reflect_reasoning_effort,
-        }
+        dialect = self.cfg.dialect.lower()
+        template_kwargs: dict[str, Any] = {}
+        if dialect in {"deepseek", "qwen4"}:
+            template_kwargs.update({
+                "enable_thinking": True,
+                "reasoning_effort": self.cfg.reflect_reasoning_effort,
+            })
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -197,25 +297,34 @@ class UnifiedDualModeLLM:
             "temperature": 0.2,
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
-            "chat_template_kwargs": template_kwargs,
         }
-        if self.cfg.dialect.lower() == "deepseek":
+        if dialect in {"deepseek", "qwen4"}:
+            payload["chat_template_kwargs"] = template_kwargs
+        if dialect == "deepseek":
             template_kwargs["thinking_mode"] = "thinking"
-        else:
+        elif dialect == "qwen4":
             payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
         return payload
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
-        await self._ensure_dedup_probe()
+        if self.cfg.api_format != "responses":
+            await self._ensure_dedup_probe()
         self.last_usage = {}
         self.last_ttft_ms = None
         t0 = time.perf_counter()
 
         force_keys: set[str] | None = None
         for attempt in range(3):
-            wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_fast_action_payload(wire_msgs)
+            if self.cfg.api_format == "responses":
+                wire_msgs, newly_sent = messages, []
+                payload = self._responses_fast_payload(wire_msgs)
+            else:
+                wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
+                payload = self.build_fast_action_payload(wire_msgs)
             yielded_any = False
+            saw_terminal_event = False
+            event_type: str | None = None
+            response_text_chunks: list[str] = []
             try:
                 async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
                     if resp.status_code == 409 and attempt == 0:
@@ -231,8 +340,8 @@ class UnifiedDualModeLLM:
                         force_keys = None
                         continue
                     if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
+                        await resp.aread()
+                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}")
                     self._uploaded_img_keys.update(newly_sent)
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -242,23 +351,62 @@ class UnifiedDualModeLLM:
                             break
                         try:
                             ev = json.loads(data_str)
-                        except json.JSONDecodeError:
+                        except json.JSONDecodeError as exc:
+                            if self.cfg.api_format == "responses":
+                                raise RuntimeError("Malformed Responses API stream event") from exc
                             continue
-                        if ev.get("error") is not None:
+                        if not isinstance(ev, dict):
+                            if self.cfg.api_format == "responses":
+                                raise RuntimeError("Invalid Responses API stream event")
+                            continue
+                        if ev.get("error") is not None or ev.get("type") in {"error", "response.failed", "response.refusal.done"}:
                             # Normal stream completion would flush a potentially truncated action.
-                            raise RuntimeError("Fast action LLM stream error")
-                        if isinstance(ev.get("usage"), dict):
-                            self.last_usage = ev["usage"]
-                        choices = ev.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        content = delta.get("content")
+                            err = ev.get("error") or (ev.get("response") or {}).get("error") or {}
+                            code = err.get("code") if isinstance(err, dict) else None
+                            raise RuntimeError(f"Fast action LLM stream error{': ' + str(code) if code else ''}")
+                        if self.cfg.api_format == "responses":
+                            event_type = ev.get("type")
+                            if event_type == "response.output_text.delta" and isinstance(ev.get("delta"), str):
+                                content = ev["delta"]
+                            else:
+                                content = None
+                            if event_type == "response.completed":
+                                saw_terminal_event = True
+                                response_obj = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+                                if response_obj.get("status") not in {None, "completed"}:
+                                    raise RuntimeError("Responses API stream returned a non-completed response")
+                                self.last_usage = self._responses_usage(response_obj.get("usage"))
+                            elif event_type == "response.refusal.delta":
+                                raise RuntimeError("Fast action LLM stream was refused")
+                            elif event_type == "response.output_text.delta":
+                                pass
+                            elif event_type == "response.incomplete":
+                                raise RuntimeError("Responses API stream ended incomplete")
+                            elif event_type in {"response.queued", "response.in_progress", "response.created"}:
+                                continue
+                            elif event_type and event_type.startswith("response.") and event_type.endswith(".delta"):
+                                raise RuntimeError(f"Unsupported Responses API stream event: {event_type}")
+                        else:
+                            if isinstance(ev.get("usage"), dict):
+                                self.last_usage = ev["usage"]
+                            choices = ev.get("choices") or []
+                            delta = choices[0].get("delta") or {} if choices else {}
+                            content = delta.get("content")
                         if content:
-                            if self.last_ttft_ms is None:
-                                self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
-                            yielded_any = True
-                            yield content
+                            if self.cfg.api_format == "responses":
+                                response_text_chunks.append(content)
+                            else:
+                                if self.last_ttft_ms is None:
+                                    self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                yielded_any = True
+                                yield content
+                    if self.cfg.api_format == "responses" and not saw_terminal_event:
+                        raise RuntimeError("Responses API stream ended without response.completed")
+                    for content in response_text_chunks:
+                        if self.last_ttft_ms is None:
+                            self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                        yielded_any = True
+                        yield content
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and self._activate_fallback(type(exc).__name__):
@@ -267,13 +415,18 @@ class UnifiedDualModeLLM:
                 raise
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
-        await self._ensure_dedup_probe()
+        if self.cfg.api_format != "responses":
+            await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
         resp: httpx.Response | None = None
         for attempt in range(3):
-            wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_low_reflect_payload(wire_msgs)
+            if self.cfg.api_format == "responses":
+                wire_msgs, newly_sent = messages, []
+                payload = self._responses_reflect_payload(wire_msgs)
+            else:
+                wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
+                payload = self.build_low_reflect_payload(wire_msgs)
             try:
                 resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
@@ -298,15 +451,21 @@ class UnifiedDualModeLLM:
         assert resp is not None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code >= 400:
-            raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}: {resp.text[:300]}")
+            raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}")
         data = resp.json()
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        if self.cfg.api_format == "responses":
+            if not isinstance(data, dict):
+                raise RuntimeError("Responses request returned an invalid response")
+            usage = self._responses_usage(data.get("usage"))
+            content, reasoning = self._responses_result(data)
+        else:
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            choices = data.get("choices") or []
+            msg = choices[0].get("message") if choices else {}
+            content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+            reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
         self.last_usage = usage
-        choices = data.get("choices") or []
-        msg = choices[0].get("message") if choices else {}
-        content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
-        reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
-        if not content:
+        if not content and reasoning:
             # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
             rescue_msgs = list(wire_msgs) + [
                 {
@@ -318,16 +477,25 @@ class UnifiedDualModeLLM:
                     ),
                 }
             ]
-            rescue_payload = self.build_fast_action_payload(rescue_msgs)
-            rescue_payload["stream"] = False
-            rescue_payload.pop("stream_options", None)
-            rescue_payload["max_tokens"] = 512
-            rescue_payload["response_format"] = {"type": "json_object"}
+            if self.cfg.api_format == "responses":
+                rescue_payload = self._responses_reflect_payload(rescue_msgs)
+                rescue_payload["max_output_tokens"] = 512
+                rescue_payload.pop("reasoning", None)
+            else:
+                rescue_payload = self.build_fast_action_payload(rescue_msgs)
+                rescue_payload["stream"] = False
+                rescue_payload.pop("stream_options", None)
+                rescue_payload["max_tokens"] = 512
+                rescue_payload["response_format"] = {"type": "json_object"}
             r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
             if r2.status_code < 400:
-                c2 = r2.json().get("choices") or []
-                m2 = c2[0].get("message") if c2 else {}
-                content = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
+                d2 = r2.json()
+                if self.cfg.api_format == "responses":
+                    content, _ = self._responses_result(d2)
+                else:
+                    c2 = d2.get("choices") or []
+                    m2 = c2[0].get("message") if c2 else {}
+                    content = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return LLMCallResult(
             content=content,
@@ -345,24 +513,38 @@ class UnifiedDualModeLLM:
         """
         import asyncio
 
-        await self._ensure_dedup_probe()
+        if self.cfg.api_format == "responses":
+            return 0.0
+
+        if self.cfg.api_format != "responses":
+            await self._ensure_dedup_probe()
         req_msgs = list(messages)
         if not req_msgs or req_msgs[-1].get("role") != "user":
             req_msgs.append({"role": "user", "content": "[PREFILL]"})
-        req_msgs, newly_sent = self._compress_images(req_msgs)
+        if self.cfg.api_format == "responses":
+            newly_sent = []
+        else:
+            req_msgs, newly_sent = self._compress_images(req_msgs)
 
         async def _send(payload: dict[str, Any]) -> None:
             resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
             if resp.status_code >= 400:
                 raise RuntimeError(f"Prefill HTTP {resp.status_code}: {resp.text[:200]}")
 
-        fast_payload = self.build_fast_action_payload(req_msgs)
-        fast_payload["stream"] = False
-        fast_payload.pop("stream_options", None)
-        fast_payload["max_tokens"] = 1
+        if self.cfg.api_format == "responses":
+            fast_payload = self._responses_fast_payload(req_msgs)
+            fast_payload["stream"] = False
+            fast_payload["max_output_tokens"] = 1
+        else:
+            fast_payload = self.build_fast_action_payload(req_msgs)
+            fast_payload["stream"] = False
+            fast_payload.pop("stream_options", None)
+            fast_payload["max_tokens"] = 1
 
         t0 = time.perf_counter()
-        if self.cfg.dialect.lower() == "deepseek":
+        if self.cfg.api_format == "responses":
+            await _send(fast_payload)
+        elif self.cfg.dialect.lower() == "deepseek":
             slow_payload = self.build_low_reflect_payload(req_msgs)
             slow_payload.pop("response_format", None)
             slow_payload["max_tokens"] = 1

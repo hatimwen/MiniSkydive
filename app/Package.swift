@@ -7,7 +7,12 @@ let swift5Mode: [SwiftSetting] = [.swiftLanguageMode(.v5)]
 
 let cltFrameworks = "/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
 let cltUsrLib = "/Library/Developer/CommandLineTools/Library/Developer/usr/lib"
-let hasCLTTesting = FileManager.default.fileExists(atPath: cltFrameworks + "/Testing.framework")
+// Use the CLT Testing.framework only when the manifest is explicitly evaluated with CLT Swift.
+// Xcode ships its matching Testing macros and must not be paired with the older CLT framework.
+let usesCommandLineTools = ProcessInfo.processInfo.environment["DEVELOPER_DIR"]?
+    .contains("CommandLineTools") ?? false
+let hasCLTTesting = usesCommandLineTools
+    && FileManager.default.fileExists(atPath: cltFrameworks + "/Testing.framework")
 
 let testSwiftSettings: [SwiftSetting] = swift5Mode + (
     hasCLTTesting

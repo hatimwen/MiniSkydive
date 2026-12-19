@@ -65,9 +65,14 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] phase in
                 self?.statusItem?.button?.setAccessibilityLabel(
-                    phase == .idle ? "MiniSkydive" : "MiniSkydive, \(phase.displayTitle)"
+                    phase == .idle ? "MiniSkydive" : "MiniSkydive, \(self?.vm.localized(phase.displayTitle) ?? phase.displayTitle)"
                 )
             }
+            .store(in: &cancellables)
+
+        vm.$appLanguage
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshLocalizedChrome() }
             .store(in: &cancellables)
 
         vm.startApp()
@@ -97,23 +102,23 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: vm.localized("Settings…"), action: #selector(menuOpenSettings), keyEquivalent: ",")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
+        appMenu.addItem(withTitle: vm.localized("Quit MiniSkydive"), action: #selector(menuQuit), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let editMenu = NSMenu(title: vm.localized("Edit"))
+        editMenu.addItem(withTitle: vm.localized("Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = NSMenuItem(title: vm.localized("Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(redo)
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: vm.localized("Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: vm.localized("Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: vm.localized("Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: vm.localized("Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
@@ -166,31 +171,37 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-        let toggleBar = NSMenuItem(title: "Show / Hide Floating Bar (⌥Space)", action: #selector(menuToggleBar), keyEquivalent: "")
+        let toggleBar = NSMenuItem(title: vm.localized("Show / Hide Floating Bar (⌥Space)"), action: #selector(menuToggleBar), keyEquivalent: "")
+        toggleBar.identifier = NSUserInterfaceItemIdentifier("toggleBar")
         toggleBar.target = self
         menu.addItem(toggleBar)
 
-        let toggleLive = NSMenuItem(title: "Toggle Live Voice (⌃Space)", action: #selector(menuToggleLive), keyEquivalent: "")
+        let toggleLive = NSMenuItem(title: vm.localized("Toggle Live Voice (⌃Space)"), action: #selector(menuToggleLive), keyEquivalent: "")
+        toggleLive.identifier = NSUserInterfaceItemIdentifier("toggleLive")
         toggleLive.target = self
         menu.addItem(toggleLive)
 
-        let toggleDraw = NSMenuItem(title: "Draw on Screen (⌥D)", action: #selector(menuToggleDraw), keyEquivalent: "")
+        let toggleDraw = NSMenuItem(title: vm.localized("Draw on Screen (⌥D)"), action: #selector(menuToggleDraw), keyEquivalent: "")
+        toggleDraw.identifier = NSUserInterfaceItemIdentifier("toggleDraw")
         toggleDraw.target = self
         menu.addItem(toggleDraw)
 
         menu.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "Settings & API…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: vm.localized("Settings & API…"), action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.identifier = NSUserInterfaceItemIdentifier("settings")
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        let historyItem = NSMenuItem(title: "Task History…", action: #selector(menuOpenHistory), keyEquivalent: "")
+        let historyItem = NSMenuItem(title: vm.localized("Task History…"), action: #selector(menuOpenHistory), keyEquivalent: "")
+        historyItem.identifier = NSUserInterfaceItemIdentifier("history")
         historyItem.target = self
         menu.addItem(historyItem)
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: vm.localized("Quit MiniSkydive"), action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.identifier = NSUserInterfaceItemIdentifier("quit")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -286,18 +297,50 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 540),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        win.title = "MiniSkydive Settings"
+        win.title = vm.localizedSettingsTitle
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: SettingsWindowView(vm: vm))
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.settingsWindow = win
+    }
+
+    private func refreshLocalizedChrome() {
+        settingsWindow?.title = vm.localizedSettingsTitle
+        historyWindow?.title = vm.localized("MiniSkydive Task History")
+        guard let menu = statusMenu else { return }
+        let titles = [
+            "toggleBar": "Show / Hide Floating Bar (⌥Space)",
+            "toggleLive": "Toggle Live Voice (⌃Space)",
+            "toggleDraw": "Draw on Screen (⌥D)",
+            "settings": "Settings & API…",
+            "history": "Task History…",
+            "quit": "Quit MiniSkydive",
+        ]
+        for item in menu.items {
+            if let key = item.identifier?.rawValue, let english = titles[key] {
+                item.title = vm.localized(english)
+            }
+        }
+        if let appMenu = NSApp.mainMenu?.items.first?.submenu {
+            if let item = appMenu.items.first { item.title = vm.localized("Settings…") }
+            if let item = appMenu.items.last { item.title = vm.localized("Quit MiniSkydive") }
+        }
+        if let editMenu = NSApp.mainMenu?.items.dropFirst().first?.submenu {
+            editMenu.title = vm.localized("Edit")
+            let keys = ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]
+            var i = 0
+            for item in editMenu.items where item.isSeparatorItem == false {
+                guard i < keys.count else { break }
+                item.title = vm.localized(keys[i]); i += 1
+            }
+        }
     }
 
     func openHistoryWindow() {
@@ -312,7 +355,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "MiniSkydive Task History"
+        win.title = vm.localized("MiniSkydive Task History")
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: HistoryWindowView(vm: vm))

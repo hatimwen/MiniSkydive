@@ -6,8 +6,8 @@ import SwiftUI
 public enum MiniSkydiveConstants {
     public static let appName = "MiniSkydive"
     public static let clientName = "MiniSkydive.app/1.0"
-    public static let defaultBrainWSURL = "ws://127.0.0.1:8790/v1/session"
-    public static let defaultBrainHTTPURL = "http://127.0.0.1:8790"
+    public static let defaultBrainWSURL = "ws://127.0.0.1:18879/v1/session"
+    public static let defaultBrainHTTPURL = "http://127.0.0.1:18879"
     /// Tag attached to `kCGEventSourceUserData` on every synthetic input event so our global
     /// keyboard monitor distinguishes agent actions from physical user input.
     public static let syntheticEventTag: Int64 = 0x05C7_D1FE
@@ -235,6 +235,8 @@ public struct InkDrawInstruction: Equatable, Sendable {
 public struct BackendRuntimeConfig: Equatable, Sendable {
     public var llmBaseURL: String
     public var llmModel: String
+    public var llmAPIFormat: String
+    public var llmDialect: String
     public var llmHasToken: Bool
     public var asrMode: String
     public var asrEndpoint: String
@@ -244,6 +246,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     public init(
         llmBaseURL: String = "",
         llmModel: String = "",
+        llmAPIFormat: String = "chat_completions",
+        llmDialect: String = "openai",
         llmHasToken: Bool = false,
         asrMode: String = "local",
         asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions",
@@ -252,6 +256,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     ) {
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
+        self.llmAPIFormat = llmAPIFormat
+        self.llmDialect = llmDialect
         self.llmHasToken = llmHasToken
         self.asrMode = asrMode
         self.asrEndpoint = asrEndpoint

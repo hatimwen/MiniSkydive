@@ -6,10 +6,11 @@ ROOT="$(cd .. && pwd)"
 
 CONFIG="${SKYDIVE_CONFIG:-release}"
 SIGN_ID="${SKYDIVE_SIGN_ID:-}"
+NO_REGISTER="${SKYDIVE_NO_REGISTER:-0}"
 if [ -z "$SIGN_ID" ]; then
   # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds
-  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
-    SIGN_ID="Skydive-Agent Dev"
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"MiniSkydive Hatimwen Dev"'; then
+    SIGN_ID="MiniSkydive Hatimwen Dev"
   fi
 fi
 OUT="build"
@@ -90,7 +91,8 @@ codesign --verify --strict "$APP"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 # Register the project root & venv Python so MiniSkydive.app always finds its brain
-SUPPORT_DIR="$HOME/Library/Application Support/Skydive-Agent"
+SUPPORT_DIR="${SKYDIVE_SUPPORT_DIR:-$HOME/Library/Application Support/MiniSkydive-Hatimwen}"
+if [ "$NO_REGISTER" != "1" ]; then
 mkdir -p "$SUPPORT_DIR"
 cat > "$SUPPORT_DIR/brain.json" <<JSON
 {
@@ -98,6 +100,9 @@ cat > "$SUPPORT_DIR/brain.json" <<JSON
   "root": "$ROOT"
 }
 JSON
+fi
 
 echo "==> done: $ROOT/app/$APP"
-echo "    registered brain: $ROOT/.venv/bin/python"
+if [ "$NO_REGISTER" != "1" ]; then
+  echo "    registered brain: $ROOT/.venv/bin/python"
+fi

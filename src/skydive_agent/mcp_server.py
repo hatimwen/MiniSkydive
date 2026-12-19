@@ -139,14 +139,14 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "computer_delegate",
         "description": (
-            "Delegate a natural-language desktop goal to a running Skydive-Agent local daemon (default http://127.0.0.1:8790), "
+            "Delegate a natural-language desktop goal to a running MiniSkydive Hatimwen local daemon (default http://127.0.0.1:18879), "
             "or query daemon status when `goal` is omitted."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "goal": {"type": "string", "description": "Optional natural-language task to run autonomously via Skydive-Agent."},
-                "brain_url": {"type": "string", "default": "http://127.0.0.1:8790"},
+                "brain_url": {"type": "string", "default": "http://127.0.0.1:18879"},
                 "timeout_s": {"type": "number", "default": 60.0},
             },
         },
@@ -317,7 +317,7 @@ class SkydiveMCPServer:
                 return await self.handle_tool_call("computer_action", fwd)
 
             if name == "computer_delegate":
-                base = str(args.get("brain_url") or "http://127.0.0.1:8790").rstrip("/")
+                base = str(args.get("brain_url") or "http://127.0.0.1:18879").rstrip("/")
                 timeout_s = float(args.get("timeout_s", 60.0))
                 goal = str(args.get("goal") or "").strip()
                 async with httpx.AsyncClient(timeout=timeout_s) as client:

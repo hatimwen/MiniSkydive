@@ -7,11 +7,11 @@ struct HistoryWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Session Runs (\(vm.tasks.count))")
+                Text(vm.localized("Session Runs (\(vm.tasks.count))"))
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if vm.tasks.contains(where: { !$0.isActive }) {
-                    Button("Clear Finished") {
+                    Button(vm.localized("Clear Finished")) {
                         vm.clearCompletedTasks()
                     }
                     .buttonStyle(MSSecondaryButtonStyle())
@@ -24,9 +24,9 @@ struct HistoryWindowView: View {
 
             if vm.tasks.isEmpty {
                 ContentUnavailableView(
-                    "No Session History Yet",
+                    vm.localized("No Session History Yet"),
                     systemImage: "clock.arrow.circlepath",
-                    description: Text("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here.")
+                    description: Text(vm.localized("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here."))
                 )
             } else {
                 List(vm.tasks) { task in
@@ -37,12 +37,12 @@ struct HistoryWindowView: View {
                                 .lineLimit(2)
                             Spacer()
                             if task.isActive {
-                                Button("Stop") { vm.dismissTask(task) }
+                                Button(vm.localized("Stop")) { vm.dismissTask(task) }
                                     .buttonStyle(.borderless)
                                     .foregroundStyle(MSDesign.rose)
                                     .font(.caption.weight(.semibold))
                             } else {
-                                Button("Run Again") { vm.rerunTask(task) }
+                                Button(vm.localized("Run Again")) { vm.rerunTask(task) }
                                     .buttonStyle(.borderless)
                                     .foregroundStyle(MSDesign.indigo)
                                     .font(.caption.weight(.semibold))
@@ -58,7 +58,7 @@ struct HistoryWindowView: View {
                         if !task.notes.isEmpty {
                             VStack(alignment: .leading, spacing: 3) {
                                 ForEach(Array(task.notes.enumerated()), id: \.offset) { _, note in
-                                    Text("• \(note)")
+                                    Text(vm.localized("• \(note)"))
                                         .font(.system(size: 12))
                                         .foregroundStyle(.secondary)
                                         .textSelection(.enabled)

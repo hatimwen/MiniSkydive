@@ -6,6 +6,45 @@ import Testing
 @Suite("MiniSkydiveKit Clean-Room Tests")
 struct MiniSkydiveKitTests {
 
+    @Test("Fork uses an isolated local backend port")
+    func forkBackendPort() {
+        #expect(MiniSkydiveConstants.defaultBrainWSURL == "ws://127.0.0.1:18879/v1/session")
+        #expect(MiniSkydiveConstants.defaultBrainHTTPURL == "http://127.0.0.1:18879")
+    }
+
+    @Test("Dry Run cannot be overridden by backend command mode")
+    func localCommandModeGate() {
+        #expect(SkydiveSessionClient.enforcedCommandMode(requested: "drive", driveMode: false) == "dry-run")
+        #expect(SkydiveSessionClient.enforcedCommandMode(requested: "dry-run", driveMode: true) == "dry-run")
+        #expect(SkydiveSessionClient.enforcedCommandMode(requested: "drive", driveMode: true) == "drive")
+        #expect(SkydiveSessionClient.enforcedCommandMode(requested: nil, driveMode: true) == "dry-run")
+    }
+
+    @Test("A different service on the local port is not a MiniSkydive backend")
+    func backendIdentityCheck() throws {
+        let mini = Data(#"{"runtime_id":"mini-skydive-hatimwen"}"#.utf8)
+        let other = Data(#"{"status":"ok"}"#.utf8)
+        #expect(BrainLauncher.isMiniSkydiveHealthResponse(mini, statusCode: 200))
+        #expect(!BrainLauncher.isMiniSkydiveHealthResponse(other, statusCode: 200))
+        #expect(!BrainLauncher.isMiniSkydiveHealthResponse(mini, statusCode: 503))
+        #expect(!BrainLauncher.isMiniSkydiveHealthResponse(Data("invalid".utf8), statusCode: 200))
+    }
+
+
+    @Test("Backend launch drops inherited provider credentials and retains MiniSkydive credentials")
+    func isolatedRuntimeEnvironment() {
+        let environment = BrainLauncher.runtimeEnvironment(
+            inherited: ["OPENAI_API_KEY": "foreign-secret", "SKYDIVE_API_TOKEN": "old-secret", "OPENAI_BASE_URL": "https://foreign.example/v1", "SKYDIVE_API_BASE_URL": "https://stale.example/v1", "SKYDIVE_MODEL": "stale-model", "PATH": "/usr/bin"],
+            explicit: ["SKYDIVE_API_TOKEN": "miniskydive-key", "SKYDIVE_API_BASE_URL": "https://api.example/v1"]
+        )
+        #expect(environment["OPENAI_API_KEY"] == nil)
+        #expect(environment["OPENAI_BASE_URL"] == nil)
+        #expect(environment["SKYDIVE_MODEL"] == nil)
+        #expect(environment["SKYDIVE_API_TOKEN"] == "miniskydive-key")
+        #expect(environment["SKYDIVE_API_BASE_URL"] == "https://api.example/v1")
+        #expect(environment["PATH"] == "/usr/bin")
+    }
+
     @Test("MediaPacketCodec encodes and decodes big-endian >BdI headers accurately")
     func mediaPacketRoundTrip() {
         let payload = Data([0xDE, 0xAD, 0xBE, 0xEF])
@@ -24,7 +63,7 @@ struct MiniSkydiveKitTests {
     func brainLauncherResolutionOrder() {
         let allInOne = BrainLauncher.resolvePlan(
             bundlePath: "/Applications/MiniSkydive.app",
-            supportDir: "/Users/test/Library/Application Support/Skydive-Agent",
+            supportDir: "/Users/test/Library/Application Support/MiniSkydive-Hatimwen",
             installRecord: nil,
             fileExists: { path in
                 path == "/Applications/MiniSkydive.app/Contents/Resources/backend/config.toml"
@@ -32,20 +71,20 @@ struct MiniSkydiveKitTests {
             }
         )
         #expect(allInOne?.pythonExecutable == "/Applications/MiniSkydive.app/Contents/Resources/backend/python/bin/python3")
-        #expect(allInOne?.workingDirectory == "/Users/test/Library/Application Support/Skydive-Agent")
+        #expect(allInOne?.workingDirectory == "/Users/test/Library/Application Support/MiniSkydive-Hatimwen")
         #expect(allInOne?.bootstrapScript == nil)
 
         let embedded = BrainLauncher.resolvePlan(
             bundlePath: "/Applications/MiniSkydive.app",
-            supportDir: "/Users/test/Library/Application Support/Skydive-Agent",
+            supportDir: "/Users/test/Library/Application Support/MiniSkydive-Hatimwen",
             installRecord: nil,
             fileExists: { path in
                 path == "/Applications/MiniSkydive.app/Contents/Resources/backend/config.toml"
                     || path == "/Applications/MiniSkydive.app/Contents/Resources/backend/setup_runtime.sh"
             }
         )
-        #expect(embedded?.pythonExecutable == "/Users/test/Library/Application Support/Skydive-Agent/venv/bin/python")
-        #expect(embedded?.workingDirectory == "/Users/test/Library/Application Support/Skydive-Agent")
+        #expect(embedded?.pythonExecutable == "/Users/test/Library/Application Support/MiniSkydive-Hatimwen/venv/bin/python")
+        #expect(embedded?.workingDirectory == "/Users/test/Library/Application Support/MiniSkydive-Hatimwen")
         #expect(embedded?.bootstrapScript == "/Applications/MiniSkydive.app/Contents/Resources/backend/setup_runtime.sh")
 
         let record = BrainLauncher.InstallRecord(python: "/repo/.venv/bin/python", root: "/repo")

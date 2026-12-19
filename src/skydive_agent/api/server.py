@@ -174,7 +174,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     async def health(req: Request) -> JSONResponse:
         target = sessions.get(_extract_session_id(req))
         data = target.status()
+        data.setdefault("dialect", target.cfg.llm.dialect)
         data["active_sessions"] = sessions.active_count()
+        data["runtime_id"] = "mini-skydive-hatimwen"
         return JSONResponse(data)
 
     async def get_config(_req: Request) -> JSONResponse:
@@ -185,6 +187,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "has_token": bool(rt.cfg.llm.api_key()),
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "llm": {
+                    "api_format": rt.cfg.llm.api_format,
                     "dialect": rt.cfg.llm.dialect,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
@@ -212,6 +215,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             ("llm_token", "api_key"),
             ("token", "api_key"),
             ("api_key", "api_key"),
+            ("api_format", "api_format"),
             ("dialect", "dialect"),
         ):
             if dst_k not in llm_in and isinstance(body.get(src_k), str):
@@ -237,10 +241,23 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
-            if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
-                r.cfg.llm.dialect = llm_in["dialect"].strip()
+            if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip().lower() in {"openai", "deepseek", "qwen4"}:
+                r.cfg.llm.dialect = llm_in["dialect"].strip().lower()
+            if isinstance(llm_in.get("api_format"), str) and llm_in["api_format"].strip().lower() in {"chat_completions", "responses"}:
+                next_format = llm_in["api_format"].strip().lower()
+                if r.cfg.llm.api_format != next_format:
+                    r.cfg.llm.api_format = next_format
+                    if hasattr(r.llm, "_dedup_checked"):
+                        r.llm._dedup_checked = False  # type: ignore[attr-defined]
+                        r.llm._dedup_enabled = False  # type: ignore[attr-defined]
+                        r.llm._uploaded_img_keys.clear()  # type: ignore[attr-defined]
             if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
-                r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
+                next_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
+                url_changed = r.cfg.llm.base_url.rstrip("/") != next_url
+                r.cfg.llm.base_url = next_url
+                if url_changed and not isinstance(llm_in.get("api_key"), str):
+                    r.cfg.llm.api_key_value = ""
+                    r.cfg.llm.api_key_cleared = True
                 if hasattr(r.llm, "_dedup_checked"):
                     r.llm._dedup_checked = False  # type: ignore[attr-defined]
                     r.llm._dedup_enabled = False  # type: ignore[attr-defined]
@@ -254,7 +271,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
                 r.cfg.asr.mode = asr_in["mode"].strip()
             if isinstance(asr_in.get("endpoint"), str) and asr_in["endpoint"].strip():
-                r.cfg.asr.endpoint = asr_in["endpoint"].strip()
+                next_endpoint = asr_in["endpoint"].strip()
+                endpoint_changed = r.cfg.asr.endpoint.rstrip("/") != next_endpoint.rstrip("/")
+                r.cfg.asr.endpoint = next_endpoint
+                if endpoint_changed and not isinstance(asr_in.get("api_key"), str):
+                    r.cfg.asr.api_key_value = ""
+                    r.cfg.asr.api_key_cleared = True
             if isinstance(asr_in.get("model"), str) and asr_in["model"].strip():
                 r.cfg.asr.model = asr_in["model"].strip()
             if isinstance(asr_in.get("api_key"), str):

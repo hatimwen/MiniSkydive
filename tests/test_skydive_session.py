@@ -198,6 +198,144 @@ def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path):
             assert asr.calls == 1
 
 
+def test_app_session_pause_blocks_frames_audio_and_refresh_capture(tmp_path):
+    class BlockingASR(MockASR):
+        def __init__(self):
+            super().__init__("must be cancelled")
+            self.started = None
+
+        async def transcribe(self, pcm: bytes, rate: int):
+            import asyncio
+            self.calls += 1
+            if self.started is None:
+                self.started = asyncio.Event()
+            self.started.set()
+            await asyncio.Event().wait()
+
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.context.runs_dir = str(tmp_path)
+    asr = BlockingASR()
+    rt = SkyDiveRuntime(cfg, llm=StubDualModeLLM(), asr=asr, history=HistoryStore(tmp_path, session_id="pause-test"))
+    app = create_app(runtime=rt)
+    captured = []
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/session") as ws:
+            ws.send_json({"type": "session.create", "data": {"client": "MiniSkydive.app/1.0", "mode": "dry-run", "modes": ["drive", "dry-run"], "live": False, "drive_consent": False}})
+            events = [ws.receive_json() for _ in range(3)]
+            assert events[0]["type"] == "session.created"
+            assert events[0]["data"]["mode"] == "dry-run"
+            assert events[1]["type"] == "computer.label.updated" and events[1]["data"]["label"] == "Idle"
+            assert events[2]["type"] == "live.state" and events[2]["data"]["on"] is False
+            session = next(iter(app.state.sessions._app_sessions.values()))
+            session._capture_local_target = lambda **kwargs: captured.append(kwargs) or ScreenFrame(jpeg_bytes=_make_jpeg(), width=800, height=500, seq=kwargs["seq"])
+            session.live_on = False
+            client.portal.call(session.handle_binary, MEDIA_HEADER.pack(1, 0.3, 8) + _make_jpeg())
+            assert session.latest_app_frame is None
+            frame = session._provide_latest_frame(9)
+            assert frame.seq == 9 and not captured
+            assert client.portal.call(session._capture_fresh_frame, 9) is None
+            client.portal.call(session.handle_json, json.dumps({"type": "media.frame.request", "data": {"request_id": "paused"}}))
+            paused_result = ws.receive_json()
+            assert paused_result["type"] == "media.frame.result" and paused_result["data"]["ok"] is False
+            session.latest_app_frame = ScreenFrame(jpeg_bytes=_make_jpeg(), width=800, height=500, seq=10)
+            session.latest_app_seq = 10
+            session._app_frames_by_seq[10] = session.latest_app_frame
+            session.runtime.push_live_stream_update(
+                speech="stale audio context",
+                frame=session.latest_app_frame,
+                change_ratio=0.5,
+            )
+            session._ptt_audio.extend(_speech_pcm24k(seconds=0.05))
+            session.runtime.vad.feed(_speech_pcm24k(seconds=0.2))
+            assert session.runtime._live_stream_frames
+            assert session._ptt_audio
+            client.portal.call(session.handle_json, json.dumps({"type": "live.start", "data": {}}))
+            started = ws.receive_json()
+            assert started["type"] == "live.state" and started["data"]["on"] is True
+            start_label = ws.receive_json()
+            assert start_label["type"] == "computer.label.updated" and start_label["data"]["label"] == "Listening"
+            session._ptt_audio.extend(_speech_pcm24k(seconds=0.05))
+            session.runtime.push_live_stream_update(speech="pending speech", frame=session.latest_app_frame)
+            session._pending_partial_text = "queued partial"
+            session.latest_app_frame = ScreenFrame(jpeg_bytes=_make_jpeg(), width=800, height=500, seq=11)
+            session.latest_app_seq = 11
+            session._app_frames_by_seq[11] = session.latest_app_frame
+            client.portal.call(session.handle_json, json.dumps({"type": "live.stop", "data": {}}))
+            stopped_events = [ws.receive_json() for _ in range(2)]
+            assert stopped_events[0]["type"] == "live.state" and stopped_events[0]["data"]["on"] is False
+            assert stopped_events[1]["type"] == "computer.label.updated" and stopped_events[1]["data"]["label"] == "Idle"
+            assert not session.runtime._live_stream_frames and not session.runtime._live_stream_notes
+            assert session.runtime._pending_partial_text is None
+            assert not session._ptt_audio and session.latest_app_frame is None
+            calls_before = asr.calls
+            client.portal.call(session.handle_binary, MEDIA_HEADER.pack(2, 0.4, 99) + _speech_pcm24k())
+            assert asr.calls == calls_before
+            client.portal.call(session.handle_json, json.dumps({"type": "live.start", "data": {}}))
+            restarted = ws.receive_json()
+            assert restarted["type"] == "live.state" and restarted["data"]["on"] is True
+            restart_label = ws.receive_json()
+            assert restart_label["type"] == "computer.label.updated" and restart_label["data"]["label"] == "Listening"
+            client.portal.call(session.handle_json, json.dumps({"type": "client.state", "data": {"live": False}}))
+            compat_stop = [ws.receive_json() for _ in range(2)]
+            assert compat_stop[0]["type"] == "live.state" and compat_stop[0]["data"]["on"] is False
+            assert compat_stop[1]["type"] == "computer.label.updated" and compat_stop[1]["data"]["label"] == "Idle"
+            client.portal.call(session.handle_json, json.dumps({"type": "client.state", "data": {"live": True}}))
+            compat_start = [ws.receive_json() for _ in range(2)]
+            assert compat_start[0]["type"] == "live.state" and compat_start[0]["data"]["on"] is True
+            assert compat_start[1]["type"] == "computer.label.updated" and compat_start[1]["data"]["label"] == "Listening"
+            client.portal.call(session.handle_json, json.dumps({"type": "live.stop", "data": {}}))
+            compat_cleanup = [ws.receive_json() for _ in range(2)]
+            assert compat_cleanup[0]["type"] == "live.state" and compat_cleanup[0]["data"]["on"] is False
+            assert compat_cleanup[1]["type"] == "computer.label.updated" and compat_cleanup[1]["data"]["label"] == "Idle"
+
+            # Exercise cancellation while capture is actually active. Repeated
+            # live.stop on an already-paused session is intentionally idempotent.
+            client.portal.call(session.handle_json, json.dumps({"type": "live.start", "data": {}}))
+            active_events = [ws.receive_json() for _ in range(2)]
+            assert active_events[0]["type"] == "live.state" and active_events[0]["data"]["on"] is True
+            assert active_events[1]["type"] == "computer.label.updated" and active_events[1]["data"]["label"] == "Listening"
+
+            async def start_then_pause():
+                session._spawn_asr_job(_speech_pcm24k())
+                await asyncio.sleep(0)
+                pending = next(iter(session._asr_tasks))
+                await asr.started.wait()
+                await session.handle_json(json.dumps({"type": "live.stop", "data": {}}))
+                await asyncio.sleep(0)
+                return pending
+
+            import asyncio
+            pending_asr = client.portal.call(start_then_pause)
+            assert pending_asr.cancelled()
+            stopped_events = [ws.receive_json() for _ in range(2)]
+            assert stopped_events[0]["type"] == "live.state" and stopped_events[0]["data"]["on"] is False
+            assert stopped_events[1]["type"] == "computer.label.updated" and stopped_events[1]["data"]["label"] == "Idle"
+            assert asr.calls == 1
+            client.portal.call(session.handle_json, json.dumps({"type": "client.state", "data": {"mode": "drive", "drive_consent": True}}))
+            assert session.mode == "drive" and session.runtime.cfg.agent.dry_run is False
+            assert ws.receive_json()["type"] == "mode.state"
+            client.portal.call(session.handle_json, json.dumps({"type": "client.state", "data": {"mode": "dry-run", "drive_consent": False}}))
+            assert session.mode == "dry-run" and session.runtime.cfg.agent.dry_run is True
+            assert ws.receive_json()["type"] == "mode.state"
+
+
+def test_legacy_app_session_handshake_still_defaults_live_and_drive(tmp_path):
+    cfg = AppConfig(vad=VADConfig(backend="energy"))
+    cfg.context.runs_dir = str(tmp_path)
+    rt = SkyDiveRuntime(cfg, llm=StubDualModeLLM(), asr=MockASR("unused"), history=HistoryStore(tmp_path, session_id="legacy-test"))
+    app = create_app(runtime=rt)
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/session") as ws:
+            ws.send_json({"type": "session.create", "data": {"client": "Skydive-Agent.app/0.2", "mode": "drive", "modes": ["drive"]}})
+            created = ws.receive_json()
+            label = ws.receive_json()
+            live = ws.receive_json()
+            assert created["type"] == "session.created" and created["data"]["mode"] == "drive"
+            assert label["type"] == "computer.label.updated" and label["data"]["label"] == "Listening"
+            assert live["type"] == "live.state" and live["data"]["on"] is True
+
+
 def test_assistant_popup_say_reply_without_gui_clicks(tmp_path):
     class SayOnlyLLM:
         def __init__(self):

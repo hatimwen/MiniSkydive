@@ -29,10 +29,35 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     private var urlSession: URLSession!
     private var webSocket: URLSessionWebSocketTask?
     private var wsURL: URL
-    private var driveMode: Bool = true
-    private var wantLive: Bool = true
-    private var includeOwnWindows: Bool = false
-    private var isStopped: Bool = true
+    private let driveModeLock = NSLock()
+    private var driveMode: Bool = false
+    private let stateLock = NSLock()
+    private var storedWantLive = false
+    private var storedMediaGeneration: UInt64 = 0
+    private var storedIncludeOwnWindows = false
+    private var storedIsStopped = true
+    private var storedSessionReady = false
+    private var wantLive: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return storedWantLive }
+        set { stateLock.lock(); storedWantLive = newValue; stateLock.unlock() }
+    }
+    private var mediaGeneration: UInt64 {
+        stateLock.lock(); defer { stateLock.unlock() }; return storedMediaGeneration
+    }
+    private var includeOwnWindows: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return storedIncludeOwnWindows }
+        set { stateLock.lock(); storedIncludeOwnWindows = newValue; stateLock.unlock() }
+    }
+    private var isStopped: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return storedIsStopped }
+        set { stateLock.lock(); storedIsStopped = newValue; stateLock.unlock() }
+    }
+    private var sessionReady: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return storedSessionReady }
+        set { stateLock.lock(); storedSessionReady = newValue; stateLock.unlock() }
+    }
+    private let screenTransitionLock = NSLock()
+    private var screenTransition: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var reconnectTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
@@ -40,6 +65,39 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     private var sessionStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var audioSeq: UInt32 = 0
     private var lastLevelReportTime: CFAbsoluteTime = 0
+
+    @discardableResult
+    private func advanceMediaGeneration() -> UInt64 {
+        stateLock.lock()
+        storedMediaGeneration &+= 1
+        let generation = storedMediaGeneration
+        stateLock.unlock()
+        return generation
+    }
+
+    private func isCurrentMediaGeneration(_ generation: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return storedMediaGeneration == generation
+    }
+
+    @discardableResult
+    private func enqueueScreenTransition(_ operation: @escaping () async -> Void) -> Task<Void, Never> {
+        screenTransitionLock.lock()
+        let previous = screenTransition
+        let next = Task {
+            await previous?.value
+            await operation()
+        }
+        screenTransition = next
+        screenTransitionLock.unlock()
+        return next
+    }
+
+    @discardableResult
+    private func stopScreenCapture() -> Task<Void, Never> {
+        enqueueScreenTransition { await self.screenCapture.stop() }
+    }
 
     public init(wsURL: URL = URL(string: MiniSkydiveConstants.defaultBrainWSURL)!) {
         self.wsURL = wsURL
@@ -55,21 +113,33 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func setDriveMode(_ enabled: Bool) {
+        driveModeLock.lock()
+        let changed = driveMode != enabled
         driveMode = enabled
+        driveModeLock.unlock()
+        guard changed else { return }
+        guard sessionReady, !isStopped else { return }
+        sendJSON(type: "client.state", data: [
+            "mode": enabled ? "drive" : "dry-run",
+            "drive_consent": enabled,
+            "live": wantLive,
+        ])
     }
 
     public func setIncludeOwnWindows(_ include: Bool) {
         guard includeOwnWindows != include else { return }
         includeOwnWindows = include
-        if !isStopped {
-            Task { await screenCapture.start(includeOwnWindows: include) }
+        if sessionReady && wantLive && !isStopped {
+            _ = startScreenCaptureIfAllowed()
         }
     }
 
     public func connect(liveOn: Bool, driveMode: Bool, includeOwnWindows: Bool) {
         self.wantLive = liveOn
+        advanceMediaGeneration()
         self.driveMode = driveMode
         self.includeOwnWindows = includeOwnWindows
+        self.sessionReady = false
         self.isStopped = false
         self.reconnectAttempt = 0
         openSocket()
@@ -77,6 +147,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     public func disconnect() {
         isStopped = true
+        sessionReady = false
         reconnectTask?.cancel()
         reconnectTask = nil
         receiveTask?.cancel()
@@ -84,17 +155,24 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         webSocket?.cancel(with: .goingAway, reason: nil)
         webSocket = nil
         micCapture.stop()
-        Task { await screenCapture.stop() }
+        stopScreenCapture()
         notifyMain { $0.sessionDidChangeConnection(.offline, detail: nil) }
     }
 
     public func setLive(_ enabled: Bool) {
+        guard wantLive != enabled else { return }
         wantLive = enabled
+        advanceMediaGeneration()
         micCapture.isMuted = !enabled
         if enabled && !isStopped {
-            micCapture.start()
-            sendJSON(type: "live.start", data: [:])
+            if sessionReady {
+                _ = startScreenCaptureIfAllowed()
+                micCapture.start()
+                sendJSON(type: "live.start", data: [:])
+            }
         } else {
+            micCapture.stop()
+            stopScreenCapture()
             sendJSON(type: "live.stop", data: [:])
         }
     }
@@ -138,6 +216,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             return BackendRuntimeConfig(
                 llmBaseURL: (llm["base_url"] as? String) ?? (obj["url"] as? String) ?? "",
                 llmModel: (llm["model"] as? String) ?? (obj["model"] as? String) ?? "",
+                llmAPIFormat: (llm["api_format"] as? String) ?? "chat_completions",
+                llmDialect: (llm["dialect"] as? String) ?? "openai",
                 llmHasToken: (llm["has_api_key"] as? Bool) ?? (obj["has_token"] as? Bool) ?? false,
                 asrMode: (asr["mode"] as? String) ?? "local",
                 asrEndpoint: (asr["endpoint"] as? String) ?? "https://api.siliconflow.cn/v1/audio/transcriptions",
@@ -153,6 +233,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         wsURL: URL,
         llmBaseURL: String,
         llmModel: String,
+        llmAPIFormat: String = "chat_completions",
+        llmDialect: String = "openai",
         llmToken: String?,
         clearLLMToken: Bool,
         asrMode: String,
@@ -165,7 +247,13 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         var payload: [String: Any] = [
             "url": llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": llmModel.trimmingCharacters(in: .whitespacesAndNewlines),
+            "api_format": llmAPIFormat,
         ]
+        if llmAPIFormat == "chat_completions" {
+            payload["dialect"] = llmDialect
+        } else {
+            payload["dialect"] = llmDialect
+        }
         if clearLLMToken {
             payload["token"] = ""
         } else if let tok = llmToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
@@ -190,23 +278,15 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         req.timeoutInterval = 6.0
         do {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (_, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                let msg = String(data: data, encoding: .utf8) ?? "HTTP error"
-                return .failure(NSError(domain: "MiniSkydive", code: 10, userInfo: [NSLocalizedDescriptionKey: msg]))
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                return .failure(NSError(domain: "MiniSkydive", code: 10, userInfo: [NSLocalizedDescriptionKey: "Backend returned HTTP \(status)." ]))
             }
-            if let fetched = await fetchRuntimeConfig(wsURL: wsURL) {
-                return .success(fetched)
+            guard let fetched = await fetchRuntimeConfig(wsURL: wsURL) else {
+                return .failure(NSError(domain: "MiniSkydive", code: 11, userInfo: [NSLocalizedDescriptionKey: "Configuration was accepted, but the backend could not confirm the saved values."]))
             }
-            return .success(BackendRuntimeConfig(
-                llmBaseURL: llmBaseURL,
-                llmModel: llmModel,
-                llmHasToken: !clearLLMToken && !(llmToken ?? "").isEmpty,
-                asrMode: asrMode,
-                asrEndpoint: asrEndpoint,
-                asrModel: asrModel,
-                asrHasToken: !clearASRToken && !(asrToken ?? "").isEmpty
-            ))
+            return .success(fetched)
         } catch {
             return .failure(error)
         }
@@ -263,8 +343,10 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         }
         sendJSON(type: "session.create", data: [
             "client": MiniSkydiveConstants.clientName,
-            "mode": driveMode ? "drive" : "dry-run",
+            "mode": currentDriveMode ? "drive" : "dry-run",
             "modes": ["drive", "dry-run"],
+            "live": wantLive,
+            "drive_consent": currentDriveMode,
             "displays": displays,
             "capabilities": ["fresh_frame"],
         ])
@@ -299,9 +381,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     private func scheduleReconnect(reason: String) {
         guard !isStopped else { return }
         webSocket = nil
+        sessionReady = false
+        sessionId = ""
+        advanceMediaGeneration()
         receiveTask?.cancel()
         micCapture.stop()
-        Task { await screenCapture.stop() }
+        stopScreenCapture()
 
         reconnectAttempt += 1
         let delay = min(6.0, pow(1.5, Double(min(reconnectAttempt, 5))) * 0.5)
@@ -317,7 +402,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     private func wireMediaCallbacks() {
         screenCapture.onFrame = { [weak self] jpegData, meta in
-            guard let self, !self.isStopped else { return }
+            guard let self, !self.isStopped, self.sessionReady, self.wantLive else { return }
             let ts = max(0, CFAbsoluteTimeGetCurrent() - self.sessionStartTime)
             let packet = MediaPacketCodec.encode(
                 channel: .jpegFrame,
@@ -337,7 +422,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         }
 
         micCapture.onPCMChunk = { [weak self] pcmData, level in
-            guard let self, !self.isStopped else { return }
+            guard let self, !self.isStopped, self.sessionReady, self.wantLive else { return }
             let now = CFAbsoluteTimeGetCurrent()
             if (now - self.lastLevelReportTime) >= 0.05 {
                 self.lastLevelReportTime = now
@@ -369,8 +454,23 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func retryScreenCaptureIfNeeded() async {
-        guard !isStopped, !screenCapture.isCapturing else { return }
-        await screenCapture.start(includeOwnWindows: includeOwnWindows)
+        guard !isStopped, sessionReady, wantLive, !screenCapture.isCapturing else { return }
+        await startScreenCaptureIfAllowed()?.value
+    }
+
+    @discardableResult
+    private func startScreenCaptureIfAllowed() -> Task<Void, Never>? {
+        guard !isStopped, sessionReady, wantLive else { return nil }
+        let generation = mediaGeneration
+        let includeWindows = includeOwnWindows
+        return enqueueScreenTransition {
+            guard !self.isStopped, self.sessionReady, self.wantLive,
+                  self.isCurrentMediaGeneration(generation) else { return }
+            await self.screenCapture.start(includeOwnWindows: includeWindows)
+            if self.isStopped || !self.sessionReady || !self.wantLive || !self.isCurrentMediaGeneration(generation) {
+                await self.screenCapture.stop()
+            }
+        }
     }
 
     // MARK: - Protocol Encoding & Decoding
@@ -434,6 +534,16 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         return nil
     }
 
+    public static func enforcedCommandMode(requested: String?, driveMode: Bool) -> String {
+        driveMode && requested == "drive" ? "drive" : "dry-run"
+    }
+
+    private var currentDriveMode: Bool {
+        driveModeLock.lock()
+        defer { driveModeLock.unlock() }
+        return driveMode
+    }
+
     private func handleIncomingJSON(_ rawText: String) {
         guard let data = rawText.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -445,8 +555,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         switch type {
         case "session.created":
             sessionId = (d["session"] as? String) ?? ""
+            sessionReady = true
             notifyMain { $0.sessionDidChangeConnection(.connected, detail: d["provider"] as? String) }
-            Task { await screenCapture.start(includeOwnWindows: includeOwnWindows) }
             if wantLive {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.isStopped, self.wantLive else { return }
@@ -472,10 +582,35 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
         case "live.state":
             let on = (d["on"] as? Bool) ?? false
-            wantLive = on
-            micCapture.isMuted = !on
-            if on { micCapture.start() }
+            // Server echoes may arrive late. Only an explicit local toggle can resume capture.
+            if !on && wantLive {
+                wantLive = false
+                advanceMediaGeneration()
+                micCapture.stop()
+                stopScreenCapture()
+            }
+            if !wantLive || isStopped {
+                if !wantLive && (micCapture.isRunning || screenCapture.isCapturing) {
+                    micCapture.stop()
+                    stopScreenCapture()
+                }
+                notifyMain { $0.sessionDidChangeLiveState(false, provider: d["provider"] as? String) }
+                break
+            }
+            let shouldRun = on && sessionReady
+            micCapture.isMuted = !shouldRun
+            if shouldRun {
+                _ = startScreenCaptureIfAllowed()
+                micCapture.start()
+            } else {
+                micCapture.stop()
+                stopScreenCapture()
+            }
             notifyMain { $0.sessionDidChangeLiveState(on, provider: d["provider"] as? String) }
+
+        case "mode.state":
+            // The UI mode is controlled locally. A server echo cannot grant control consent.
+            break
 
         case "live.activity":
             let speaking = (d["active"] as? Bool) ?? false
@@ -513,7 +648,18 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             let requestId = (d["request_id"] as? String) ?? ""
             Task { [weak self] in
                 guard let self else { return }
-                guard let (data, meta) = await self.screenCapture.captureFreshFrame() else {
+                guard self.wantLive && self.sessionReady && !self.isStopped else {
+                    self.sendJSON(type: "media.frame.result", data: ["request_id": requestId, "ok": false])
+                    return
+                }
+                let generation = self.mediaGeneration
+                guard let (data, meta) = await self.screenCapture.captureFreshFrame(allowCapture: {
+                    self.wantLive && self.sessionReady && !self.isStopped && self.isCurrentMediaGeneration(generation)
+                }) else {
+                    self.sendJSON(type: "media.frame.result", data: ["request_id": requestId, "ok": false])
+                    return
+                }
+                guard self.wantLive && self.sessionReady && !self.isStopped && self.mediaGeneration == generation else {
                     self.sendJSON(type: "media.frame.result", data: ["request_id": requestId, "ok": false])
                     return
                 }
@@ -539,7 +685,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 guard let cmdId = item["cmd_id"] as? String,
                       let line = item["line"] as? String else { return nil }
                 let seq = UInt32((item["frame_seq"] as? NSNumber)?.intValue ?? 0)
-                let mode = (item["mode"] as? String) ?? (driveMode ? "drive" : "dry-run")
+                let mode = Self.enforcedCommandMode(requested: item["mode"] as? String, driveMode: currentDriveMode)
                 let target = item["target"] as? [String: Any]
                 let disp = (target?["display"] as? NSNumber)?.intValue
                 return IncomingCommand(cmdId: cmdId, line: line, frameSeq: seq, mode: mode, displayId: disp)
@@ -549,6 +695,13 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 guard let self else { return }
                 var results: [[String: Any]] = []
                 for cmd in cmds {
+                    let safeCommand = IncomingCommand(
+                        cmdId: cmd.cmdId,
+                        line: cmd.line,
+                        frameSeq: cmd.frameSeq,
+                        mode: Self.enforcedCommandMode(requested: cmd.mode, driveMode: self.currentDriveMode),
+                        displayId: cmd.displayId
+                    )
                     let frameSz = self.screenCapture.latestFrameSize
                     let dispId = self.screenCapture.activeDisplayId
                     if let parsed = QuartzActionExecutor.parse(line: cmd.line) {
@@ -568,7 +721,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                         }
                     }
                     let outcome = await self.executor.execute(
-                        command: cmd,
+                        command: safeCommand,
                         frameSize: frameSz,
                         displayId: dispId
                     )

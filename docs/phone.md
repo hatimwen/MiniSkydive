@@ -20,7 +20,7 @@ MiniSkydive supports two ways to control an Android phone with real-time voice, 
 3. Switch MiniSkydive's **Control Target** to **Android Phone (ADB)** in any of three ways:
    - **macOS App (`.dmg`)**: Open **Settings → General → Control Target** → select **`Android Phone (ADB)`** → click **`Open Live Phone Mirror`**.
    - **Windows App (`.exe`)**: Click **`⚙`** on the Floating Bar → select **`📱 Android Phone (ADB)`** → **Save & Apply**.
-   - **CLI / Source**: Run `./start_phone.sh` (or `skydive-agent serve --target phone --live`) and open `http://127.0.0.1:8790/phone`.
+   - **CLI / Source**: Run `./start_phone.sh` (or `skydive-agent serve --target phone --live`) and open `http://127.0.0.1:18879/phone`.
 
 ## Features
 

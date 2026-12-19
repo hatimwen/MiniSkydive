@@ -20,6 +20,7 @@ public final class MicCaptureEngine {
     private var monoSourceFormat: AVAudioFormat?
     private var activeInputFormat: AVAudioFormat?
     private var isRequestingPermission: Bool = false
+    private var captureGeneration: UInt64 = 0
     private var consecutiveZeroBuffers: Int = 0
     private var aecDisabledByFallback: Bool = false
     private var configChangeObserver: NSObjectProtocol?
@@ -41,7 +42,15 @@ public final class MicCaptureEngine {
     }
 
     public func start() {
+        start(expectedGeneration: nil)
+    }
+
+    private func start(expectedGeneration: UInt64?) {
         lock.lock()
+        if let expectedGeneration, captureGeneration != expectedGeneration {
+            lock.unlock()
+            return
+        }
         if isRunning {
             lock.unlock()
             return
@@ -59,14 +68,25 @@ public final class MicCaptureEngine {
                 return
             }
             isRequestingPermission = true
+            let requestGeneration = captureGeneration
             lock.unlock()
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 guard let self else { return }
                 self.lock.lock()
+                guard self.captureGeneration == requestGeneration else {
+                    self.isRequestingPermission = false
+                    self.lock.unlock()
+                    return
+                }
                 self.isRequestingPermission = false
                 self.lock.unlock()
                 if granted {
-                    DispatchQueue.main.async { self.start() }
+                    DispatchQueue.main.async {
+                        self.lock.lock()
+                        let stillCurrent = self.captureGeneration == requestGeneration
+                        self.lock.unlock()
+                        if stillCurrent { self.start(expectedGeneration: requestGeneration) }
+                    }
                 } else {
                     self.onError?("Microphone permission denied — enable MiniSkydive in System Settings → Privacy & Security → Microphone")
                 }
@@ -161,12 +181,17 @@ public final class MicCaptureEngine {
     private func handleAudioRouteChange() {
         lock.lock()
         let wasRunning = isRunning
+        let generation = captureGeneration
         lock.unlock()
         guard wasRunning else { return }
         NSLog("MiniSkydive: Audio hardware configuration changed; restarting microphone stream")
         stop()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.start()
+            guard let self else { return }
+            self.lock.lock()
+            let stillCurrent = self.captureGeneration == generation + 1
+            self.lock.unlock()
+            if stillCurrent { self.start() }
         }
     }
 
@@ -189,6 +214,8 @@ public final class MicCaptureEngine {
     public func stop() {
         lock.lock()
         defer { lock.unlock() }
+        captureGeneration &+= 1
+        isRequestingPermission = false
         if let obs = configChangeObserver {
             NotificationCenter.default.removeObserver(obs)
             configChangeObserver = nil
@@ -223,7 +250,7 @@ public final class MicCaptureEngine {
     }
 
     private func processInputBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard !isMuted else {
+        guard isRunning, !isMuted else {
             onPCMChunk?(Data(), 0)
             return
         }

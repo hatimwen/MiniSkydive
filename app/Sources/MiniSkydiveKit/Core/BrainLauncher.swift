@@ -3,6 +3,28 @@ import Foundation
 /// Locates, bootstraps (for standalone DMG installs), and manages the local Python
 /// `skydive-agent serve` runtime process.
 public final class BrainLauncher {
+    private static let inheritedCredentialKeys = [
+        "OPENAI_API_KEY", "SKYDIVE_API_TOKEN", "SKYDIVE_LLM_API_KEY", "SKYDIVE_DS_LLM_API_KEY",
+        "SKYDIVE_ASR_API_KEY", "SKYDIVE_ASR_TOKEN", "SKYDIVE_DS_ASR_API_KEY",
+    ]
+    private static let inheritedProviderConfigKeys = [
+        "OPENAI_BASE_URL", "SKYDIVE_API_BASE_URL", "SKYDIVE_DS_LLM_BASE_URL",
+        "SKYDIVE_MODEL", "SKYDIVE_DS_LLM_MODEL", "SKYDIVE_API_FORMAT", "SKYDIVE_API_DIALECT", "SKYDIVE_DS_DIALECT",
+        "SKYDIVE_FALLBACK_API_BASE_URL", "SKYDIVE_FALLBACK_LLM_BASE_URL", "SKYDIVE_FALLBACK_MODEL",
+        "SKYDIVE_FALLBACK_API_TOKEN", "SKYDIVE_FALLBACK_API_KEY",
+        "SKYDIVE_ASR_URL", "SKYDIVE_DS_ASR_ENDPOINT", "SKYDIVE_ASR_MODEL", "SKYDIVE_DS_ASR_MODEL",
+    ]
+
+    public static func runtimeEnvironment(
+        inherited: [String: String],
+        explicit: [String: String] = [:]
+    ) -> [String: String] {
+        var result = inherited
+        for key in inheritedCredentialKeys + inheritedProviderConfigKeys { result.removeValue(forKey: key) }
+        for (key, value) in explicit where !value.isEmpty { result[key] = value }
+        return result
+    }
+
     public struct InstallRecord: Codable, Equatable, Sendable {
         public let python: String
         public let root: String
@@ -38,7 +60,7 @@ public final class BrainLauncher {
             return URL(fileURLWithPath: custom, isDirectory: true)
         }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Skydive-Agent", isDirectory: true)
+            .appendingPathComponent("MiniSkydive-Hatimwen", isDirectory: true)
     }
 
     public static var logDirectoryURL: URL {
@@ -46,7 +68,7 @@ public final class BrainLauncher {
             return URL(fileURLWithPath: custom, isDirectory: true)
         }
         return FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Logs/Skydive-Agent", isDirectory: true)
+            .appendingPathComponent("Logs/MiniSkydive-Hatimwen", isDirectory: true)
     }
 
     public static var brainLogURL: URL {
@@ -62,9 +84,18 @@ public final class BrainLauncher {
 
     public init() {}
 
+    /// Python used for user-initiated local integrations such as reading CC Switch.
+    /// Prefer the same isolated runtime as the backend instead of Finder's system Python.
+    public static func integrationPythonExecutable() -> String? {
+        guard let plan = resolvePlan(), FileManager.default.isExecutableFile(atPath: plan.pythonExecutable) else {
+            return nil
+        }
+        return plan.pythonExecutable
+    }
+
     /// Pure resolution of how to start the local Python runtime:
     /// 1. Embedded backend inside `MiniSkydive.app/Contents/Resources/backend` (standalone `.dmg`)
-    /// 2. Registered `~/Library/Application Support/Skydive-Agent/brain.json` (source build)
+    /// 2. Registered `~/Library/Application Support/MiniSkydive-Hatimwen/brain.json` (source build)
     /// 3. Ancestor repo `.venv/bin/python` + `config.toml` when launched from `<repo>/app/build/`
     public static func resolvePlan(
         bundlePath: String = Bundle.main.bundlePath,
@@ -155,14 +186,14 @@ public final class BrainLauncher {
         }
 
         // Run first-launch bootstrap script if needed (standalone DMG)
-        let readyMarker = (Self.supportDirectoryURL.path as NSString).appendingPathComponent("venv/.miniskydive_ready")
+        let readyMarker = (Self.supportDirectoryURL.path as NSString).appendingPathComponent("venv/.miniskydive_hatimwen_ready")
         if let setup = plan.bootstrapScript,
            (!FileManager.default.isExecutableFile(atPath: plan.pythonExecutable)
             || !FileManager.default.fileExists(atPath: readyMarker)) {
             onProgress?("First launch: setting up local Python & speech runtime (~30s)…")
             let ok = await runBootstrap(scriptPath: setup, supportDir: Self.supportDirectoryURL.path)
             if !ok {
-                return .failed("Failed to initialize Python runtime. Check ~/Library/Logs/Skydive-Agent/brain.log")
+                return .failed("Failed to initialize Python runtime. Check MiniSkydive Hatimwen's brain.log")
             }
         }
         onProgress?("Starting local MiniSkydive engine…")
@@ -172,7 +203,7 @@ public final class BrainLauncher {
         }
 
         let host = wsURL.host ?? "127.0.0.1"
-        let port = wsURL.port ?? 8790
+        let port = wsURL.port ?? 18879
 
         do {
             try FileManager.default.createDirectory(
@@ -196,14 +227,14 @@ public final class BrainLauncher {
                 "--host", host,
                 "--port", String(port),
             ]
-            var env = ProcessInfo.processInfo.environment
+            var env = Self.runtimeEnvironment(inherited: ProcessInfo.processInfo.environment, explicit: extraEnv)
             let basePath = env["PATH"] ?? "/usr/bin:/bin"
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(basePath)"
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
-            for (k, v) in extraEnv where !v.isEmpty {
-                env[k] = v
-            }
+            env["SKYDIVE_SUPPORT_DIR"] = Self.supportDirectoryURL.path
+            env["SKYDIVE_LOG_DIR"] = Self.logDirectoryURL.path
+            env["SKYDIVE_RUNS_DIR"] = Self.supportDirectoryURL.appendingPathComponent("runs", isDirectory: true).path
             proc.environment = env
             proc.standardOutput = logHandle
             proc.standardError = logHandle
@@ -221,7 +252,7 @@ public final class BrainLauncher {
             }
             let terminated = lock.withLock { !(childProcess?.isRunning ?? false) }
             if terminated {
-                return .failed("Backend exited during startup. Check ~/Library/Logs/Skydive-Agent/brain.log")
+                return .failed("Backend exited during startup. Check MiniSkydive Hatimwen's brain.log")
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
@@ -243,14 +274,20 @@ public final class BrainLauncher {
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.5
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse {
-                return (200..<300).contains(http.statusCode)
-            }
-            return false
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { return false }
+            return Self.isMiniSkydiveHealthResponse(data, statusCode: http.statusCode)
         } catch {
             return false
         }
+    }
+
+    public static func isMiniSkydiveHealthResponse(_ data: Data, statusCode: Int) -> Bool {
+        guard (200..<300).contains(statusCode),
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return body["runtime_id"] as? String == "mini-skydive-hatimwen"
     }
 
     private func runBootstrap(scriptPath: String, supportDir: String) async -> Bool {

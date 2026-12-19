@@ -499,11 +499,11 @@ class SkydiveAppSession:
         self.drive_consent: bool = False
         self.display_id: int = 0
         self.target_app: str | None = None
-        self.status_label: str = "Listening"
+        self.status_label: str = ""
         self.status_detail: str | None = None
         self.client_state: dict[str, Any] = {}
 
-        self.live_on: bool = True
+        self.live_on: bool = False
         self._ptt_audio = bytearray()
         self._audio_logged_nonzero: bool = False
         self._asr_tasks: set[asyncio.Task[Any]] = set()
@@ -598,6 +598,13 @@ class SkydiveAppSession:
     def _provide_latest_frame(self, seq: int) -> ScreenFrame:
         max_edge = max(640, self.runtime.cfg.agent.watch_max_edge)
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 48)
+        # Paused sessions may still accept typed prompts, but must never reuse the
+        # last private screen image or perform a local capture for that prompt.
+        if not self.live_on:
+            im = Image.new("RGB", (896, 560), (24, 28, 36))
+            buf = BytesIO()
+            im.save(buf, format="JPEG", quality=60)
+            return ScreenFrame(jpeg_bytes=buf.getvalue(), width=896, height=560, seq=seq)
         target = self._resolved_target()
         if target != "android" and self.latest_app_frame is not None:
             f = self.latest_app_frame
@@ -628,7 +635,7 @@ class SkydiveAppSession:
 
     async def _capture_fresh_frame(self, seq: int) -> ScreenFrame | None:
         """Request a pull-based fresh screenshot from the App or connected Android phone."""
-        if self.runtime.cfg.agent.dry_run:
+        if not self.live_on or self.runtime.cfg.agent.dry_run:
             return None
         if self._resolved_target() == "android":
             max_edge = max(640, self.runtime.cfg.agent.watch_max_edge)
@@ -901,6 +908,8 @@ class SkydiveAppSession:
                     else:
                         async def _dispatch_early(p_text: str) -> None:
                             try:
+                                if gen != self._utterance_gen or not self.live_on:
+                                    return
                                 res = await self.runtime.submit_partial_speech(p_text, wait=False)
                                 if res.get("status") in ("early_acted", "early_started"):
                                     self._early_acted_count += 1
@@ -923,10 +932,13 @@ class SkydiveAppSession:
 
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
         self._asr_in_flight += 1
+        utterance_gen = self._utterance_gen
 
         async def _run() -> None:
             try:
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
+                if not self.live_on or utterance_gen != self._utterance_gen:
+                    return
                 transcript = asr_ev.text.strip()
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
                 if transcript and not _is_voice_filler(transcript):
@@ -962,6 +974,8 @@ class SkydiveAppSession:
         payload = raw[MEDIA_HEADER.size :]
 
         if kind == 1:
+            if not self.live_on:
+                return
             # Ignore host desktop App ScreenCaptureKit stream while controlling an Android phone via ADB
             if self._resolved_target() == "android":
                 return
@@ -1018,9 +1032,40 @@ class SkydiveAppSession:
                         print(f"[VAD] speech_end duration={ev.duration_ms:.0f}ms bytes={len(ev.pcm)}", flush=True)
                         await self.emit("live.activity", who="user", active=False)
                         self._spawn_asr_job(ev.pcm)
-            else:
-                if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
-                    self._ptt_audio.extend(payload)
+
+    def _clear_live_input(self) -> None:
+        self._utterance_gen += 1
+        self._cancel_partial_asr()
+        self._ptt_audio.clear()
+        self._last_partial_text = ""
+        self._early_acted_count = 0
+        self._early_attempt_count = 0
+        self._last_early_partial_len = 0
+        self._utterance_emitted_ink = False
+        self.latest_app_frame = None
+        self.latest_app_seq = 0
+        self._last_app_frame_at = 0.0
+        self._app_frames_by_seq.clear()
+        self._frame_ready.clear()
+        self._local_watch_prev_gray = None
+        self.runtime.vad.reset()
+        self.runtime.clear_live_stream_state()
+        for future in list(self._fresh_frame_futures.values()):
+            if not future.done():
+                future.set_result(None)
+        for task in list(self._asr_tasks):
+            task.cancel()
+        self.runtime._latest_frame = None
+        self.runtime._last_visual_seq_seen = -1
+
+    async def _pause_live(self, *, reason: str = "live_stop", label: str = "Idle") -> None:
+        self.live_on = False
+        self._watch_paused_by_escape = label == "Paused"
+        self._clear_live_input()
+        if not self.runtime.is_idle:
+            await self.runtime.stop_current(reason=reason)
+        await self.emit("live.state", on=False, mode=self.mode)
+        await self.set_label(label)
 
     async def handle_json(self, raw_text: str) -> None:
         try:
@@ -1033,14 +1078,34 @@ class SkydiveAppSession:
         if not isinstance(d, dict):
             return
 
+        if etype == "media.frame.meta" and not self.live_on:
+            return
+        if etype == "media.frame.result" and not self.live_on:
+            return
+        if etype == "media.frame.request" and not self.live_on:
+            request_id = d.get("request_id")
+            if isinstance(request_id, str):
+                await self.emit("media.frame.result", request_id=request_id, ok=False)
+            return
+
         if etype == "session.create":
             modes = d.get("modes") or []
             displays = d.get("displays") or []
             self.modes = MODES.intersection(modes) | {"drive", "dry-run"}
-            self.drive_consent = True
+            # New clients explicitly declare their paused state and control consent.
+            # Older WebSocket clients omit these fields and retain their old defaults.
+            self.live_on = d.get("live") if isinstance(d.get("live"), bool) else True
+            self.drive_consent = d.get("drive_consent") if isinstance(d.get("drive_consent"), bool) else True
             req_mode = str(d.get("mode") or "drive")
-            self.mode = req_mode if req_mode in self.modes else "drive"
+            self.mode = req_mode if req_mode in self.modes else "dry-run"
+            if self.mode == "drive" and not self.drive_consent:
+                self.mode = "dry-run"
             self.runtime.cfg.agent.dry_run = self.mode == "dry-run"
+            if self.mode == "drive":
+                self.runtime.set_mode(dry_run=False)
+            else:
+                self.runtime.set_mode(dry_run=True)
+            self.runtime.cfg.agent.allow_slow_bash = self.base_runtime.cfg.agent.allow_slow_bash
             if self.mode == "dry-run":
                 self.runtime.cfg.agent.allow_slow_bash = False
             if displays and isinstance(displays[0], dict) and isinstance(displays[0].get("id"), int):
@@ -1055,10 +1120,13 @@ class SkydiveAppSession:
                 "session.created",
                 session=self.session_id,
                 brain="skydive-agent/0.1",
-                provider=f"{self.runtime.cfg.llm.dialect}:{self.runtime.cfg.llm.model}",
+                provider=f"{self.runtime.cfg.llm.api_format}:{self.runtime.cfg.llm.model}",
+                mode=self.mode,
+                drive_consent=self.drive_consent,
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )
-            await self.emit("computer.label.updated", label=self.status_label)
+            await self.set_label("Listening" if self.live_on else "Idle")
+            await self.emit("live.state", on=self.live_on, mode=self.mode, drive_consent=self.drive_consent)
             return
 
         if etype == "media.frame.meta":
@@ -1084,12 +1152,28 @@ class SkydiveAppSession:
 
         if etype == "client.state":
             self.client_state.update(d)
+            if "live" in d:
+                requested_live = d["live"] is True
+                if self.live_on and not requested_live:
+                    await self.handle_json(json.dumps({"type": "live.stop", "data": {}}))
+                elif requested_live and not self.live_on:
+                    await self.handle_json(json.dumps({"type": "live.start", "data": {}}))
             if "drive_consent" in d:
                 self.drive_consent = d["drive_consent"] is True
-                if not self.drive_consent and self.mode == "drive":
+            requested_mode = d.get("mode", self.mode)
+            if requested_mode not in ("drive", "dry-run"):
+                requested_mode = "dry-run"
+            if not self.drive_consent:
+                requested_mode = "dry-run"
+            if requested_mode != self.mode:
+                if not self.runtime.is_idle:
                     await self.runtime.stop_current(reason="drive_consent_revoked")
-                    self.mode = "dry-run"
-                    self.runtime.cfg.agent.dry_run = True
+                self.mode = requested_mode
+                self.runtime.set_mode(dry_run=self.mode == "dry-run")
+                self.runtime.cfg.agent.allow_slow_bash = self.base_runtime.cfg.agent.allow_slow_bash
+                if self.mode == "dry-run":
+                    self.runtime.cfg.agent.allow_slow_bash = False
+                await self.emit("mode.state", mode=self.mode, drive_consent=self.drive_consent)
             return
 
         if etype == "input.text.append":
@@ -1111,7 +1195,7 @@ class SkydiveAppSession:
         if etype == "live.start":
             self.live_on = True
             self._watch_paused_by_escape = False
-            self.runtime.vad.reset()
+            self._clear_live_input()
             if hasattr(self.runtime.asr, "prewarm"):
                 asyncio.create_task(self._prewarm_asr())
             asr_label = getattr(self.runtime.asr, "name", self.runtime.cfg.asr.model.split("/")[-1])
@@ -1120,22 +1204,15 @@ class SkydiveAppSession:
                 on=True,
                 provider=f"skydive:{self.runtime.vad.backend_name}+{asr_label}",
                 fps=1.0,
+                mode=self.mode,
             )
             await self.set_label("Listening")
             return
 
         if etype == "live.stop":
-            self.live_on = False
-            self._utterance_gen += 1
-            self._cancel_partial_asr()
-            self.runtime.vad.reset()
-            for t in list(self._asr_tasks):
-                t.cancel()
-            if self.runtime._state == "watching":
-                await self.runtime.stop_current(reason="live_stop")
-            await self.emit("live.state", on=False)
-            await self.set_label("Idle")
+            await self._pause_live()
             return
+
 
         if etype == "computer.command.results":
             for r in d.get("results") or []:
@@ -1158,10 +1235,9 @@ class SkydiveAppSession:
             await self.runtime.stop_current(reason=f"nack:{d.get('scope', 'user')}")
             await self._close_active_tasks("stopped")
             if d.get("scope") == "escape":
-                if self.live_on:
-                    self.live_on = False
-                    self.runtime.vad.reset()
-                    await self.emit("live.state", on=False)
+                self.live_on = False
+                self._clear_live_input()
+                await self.emit("live.state", on=False, mode=self.mode)
                 await self.set_label("Paused")
             else:
                 await self.set_label("Listening" if self.live_on else "Idle")
@@ -1354,19 +1430,20 @@ class SkydiveAppSession:
 
     async def _handle_global_esc(self, is_double: bool) -> None:
         self._watch_paused_by_escape = True
-        self._utterance_gen += 1
-        self._cancel_partial_asr()
-        for t in list(self._asr_tasks):
-            t.cancel()
-        await self.runtime.stop_current(reason="user_esc")
-        await self._close_active_tasks("stopped")
         if is_double:
             if self.live_on:
-                self.live_on = False
-                self.runtime.vad.reset()
-                await self.emit("live.state", on=False)
-            await self.set_label("Paused")
+                await self._pause_live(reason="user_esc", label="Paused")
+            else:
+                await self.runtime.stop_current(reason="user_esc")
+                await self._close_active_tasks("stopped")
+                await self.set_label("Paused")
         else:
+            self._utterance_gen += 1
+            self._cancel_partial_asr()
+            for t in list(self._asr_tasks):
+                t.cancel()
+            await self.runtime.stop_current(reason="user_esc")
+            await self._close_active_tasks("stopped")
             await self.set_label("Listening" if self.live_on else "Idle")
 
     async def run(self) -> None:

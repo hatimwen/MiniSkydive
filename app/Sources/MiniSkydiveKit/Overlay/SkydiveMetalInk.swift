@@ -75,8 +75,13 @@ private enum Spline {
         let ab = sqrt(max(0.0001, simd_distance(a, b)))
         let bc = sqrt(max(0.0001, simd_distance(b, c)))
         let cd = sqrt(max(0.0001, simd_distance(c, d)))
-        let m = bc * ((b - a) / ab - (c - a) / (ab + bc)) + (c - b)
-        let n = bc * ((d - c) / cd - (d - b) / (bc + cd)) + (c - b)
+        let bMinusA: SIMD2<Float> = b - a
+        let cMinusA: SIMD2<Float> = c - a
+        let dMinusC: SIMD2<Float> = d - c
+        let dMinusB: SIMD2<Float> = d - b
+        let cMinusB: SIMD2<Float> = c - b
+        let m: SIMD2<Float> = bc * (bMinusA / ab - cMinusA / (ab + bc)) + cMinusB
+        let n: SIMD2<Float> = bc * (dMinusC / cd - dMinusB / (bc + cd)) + cMinusB
         // A broad wash tolerates longer chords. Limit overdraw for wide
         // brushes, while keeping several samples even on tight bends.
         let step = min(36, max(3, diameter * 0.105))

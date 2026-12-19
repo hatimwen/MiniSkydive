@@ -20,7 +20,7 @@ MiniSkydive 提供两种安卓手机实时语音控屏方式，均支持**离线
 3. 任选一种方式切换到 **Android 手机模式**：
    - **macOS 客户端（`.dmg`）**：打开 **Settings → General → Control Target** → 选择 **`Android Phone (ADB)`** → 点击 **`Open Live Phone Mirror`** 打开实时投屏；
    - **Windows 客户端（`.exe`）**：点击底部悬浮栏 **`⚙`** → 勾选 **`📱 Android Phone (ADB)`** → **Save & Apply**；
-   - **命令行一键启动**：运行 `./start_phone.sh`（或 `skydive-agent serve --target phone --live`），浏览器访问 `http://127.0.0.1:8790/phone`。
+   - **命令行一键启动**：运行 `./start_phone.sh`（或 `skydive-agent serve --target phone --live`），浏览器访问 `http://127.0.0.1:18879/phone`。
 
 ## 核心支持能力
 

@@ -140,36 +140,38 @@ struct FloatingCompanionView: View {
     // MARK: - Phase Badge Info
 
     private var phaseDisplay: (label: String, color: Color, busy: Bool) {
+        let mode = vm.localized(vm.driveMode ? "DRIVE" : "DRY RUN")
+        func status(_ label: String) -> String { "\(mode) · \(vm.localized(label))" }
         switch vm.connection {
-        case .offline: return ("OFFLINE", .secondary, false)
-        case .connecting: return ("SYNC", MSDesign.amber, false)
-        case .unreachable: return ("RETRY", MSDesign.rose, false)
+        case .offline: return (vm.localized("OFFLINE"), .secondary, false)
+        case .connecting: return (vm.localized("SYNC"), MSDesign.amber, false)
+        case .unreachable: return (vm.localized("RETRY"), MSDesign.rose, false)
         case .connected:
             if vm.isSpeaking {
-                return ("HEARING", MSDesign.sky, false)
+                return (status("HEARING"), MSDesign.sky, false)
             }
             let busy = vm.activeTask != nil || vm.phase == .working
             let word = vm.phaseLabel.trimmingCharacters(in: .whitespacesAndNewlines)
             if !vm.liveEnabled && !busy {
-                return ("PAUSED", MSDesign.amber, false)
+                return (status("PAUSED"), MSDesign.amber, false)
             }
             let lower = word.lowercased()
             if lower.contains("plan") || lower.contains("think") {
-                return (word.uppercased(), MSDesign.indigo, true)
+                return (status("plan"), MSDesign.indigo, true)
             }
             if lower.contains("search") || lower.contains("recall") {
-                return (word.uppercased(), MSDesign.sky, true)
+                return (status("search"), MSDesign.sky, true)
             }
             if lower.contains("tool") || lower.contains("bash") {
-                return (word.uppercased(), MSDesign.amber, true)
+                return (status("tool"), MSDesign.amber, true)
             }
             if lower.contains("action") || busy {
-                return ((word.isEmpty ? "ACTION" : word.uppercased()), MSDesign.sky, true)
+                return (status("ACTION"), MSDesign.sky, true)
             }
             if !word.isEmpty && vm.phase == .listening {
-                return ("LISTENING", MSDesign.emerald, false)
+                return (status("LISTENING"), MSDesign.emerald, false)
             }
-            return vm.liveEnabled ? ("LIVE", MSDesign.emerald, false) : ("PAUSED", MSDesign.amber, false)
+            return (status(vm.liveEnabled ? "LIVE" : "PAUSED"), vm.liveEnabled ? MSDesign.emerald : MSDesign.amber, false)
         }
     }
 
@@ -218,10 +220,10 @@ struct FloatingCompanionView: View {
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .help(vm.liveEnabled ? "Click to pause 24/7 voice & vision (⌃Space)" : "Click to start 24/7 voice & vision (⌃Space)")
+            .help(vm.localized(vm.liveEnabled ? "Click to pause 24/7 voice & vision (⌃Space)" : "Click to start 24/7 voice & vision (⌃Space)"))
 
             // Center: Direct inline prompt input
-            TextField(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…", text: $vm.draftText)
+            TextField(vm.localized(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…"), text: $vm.draftText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.primary)
@@ -235,14 +237,14 @@ struct FloatingCompanionView: View {
                 Button { vm.stopCurrentTask() } label: {
                     HStack(spacing: 4) {
                         RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 7, height: 7)
-                        Text("Stop").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.white)
+                        Text(vm.localized("Stop")).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.white)
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 30)
                     .background(Capsule().fill(MSDesign.rose))
                 }
                 .buttonStyle(.plain)
-                .help("Stop current action (Esc)")
+                .help(vm.localized("Stop current action (Esc)"))
             } else if hasText {
                 Button { vm.submitDraft() } label: {
                     Image(systemName: "arrow.up")
@@ -268,20 +270,20 @@ struct FloatingCompanionView: View {
                 barIconButton(
                     "paintbrush.pointed",
                     active: drawer == .ink || vm.overlay.model.drawModeActive || vm.overlay.model.hasActiveInk,
-                    help: "Screen ink and captions (⌥D to draw)"
+                    help: vm.localized("Screen ink and captions (⌥D to draw)")
                 ) {
                     drawer = (drawer == .ink) ? .none : .ink
                 }
-                barIconButton("key.horizontal", active: drawer == .api, help: "API URL, Model & Token") {
+                barIconButton("key.horizontal", active: drawer == .api, help: vm.localized("API URL, Model & Token")) {
                     drawer = (drawer == .api) ? .none : .api
                     if drawer == .api {
                         Task { await vm.syncConfigFromBackend() }
                     }
                 }
-                barIconButton("list.bullet.rectangle", active: drawer == .activity, help: "Active & Recent Runs") {
+                barIconButton("list.bullet.rectangle", active: drawer == .activity, help: vm.localized("Active & Recent Runs")) {
                     drawer = (drawer == .activity) ? .none : .activity
                 }
-                barIconButton("gearshape", active: false, help: "Settings", action: openSettings)
+                barIconButton("gearshape", active: false, help: vm.localized("Settings"), action: openSettings)
             }
         }
         .padding(.horizontal, 9)
@@ -330,7 +332,7 @@ struct FloatingCompanionView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(2)
             Spacer()
-            Button("Reconnect") {
+            Button(vm.localized("Reconnect")) {
                 vm.bootAndConnect()
             }
             .buttonStyle(MSSecondaryButtonStyle())
@@ -348,13 +350,13 @@ struct FloatingCompanionView: View {
 
         let msg: String = {
             if micNotDetermined && !needScreen {
-                return "Microphone access required for live voice control."
+                return vm.localized("Microphone access required for live voice control.")
             } else if needScreen {
-                return "Screen Recording required — enable MiniSkydive in System Settings (after an update, remove with '-' & re-add), then Relaunch."
+                return vm.localized("Screen Recording required — enable MiniSkydive in System Settings (after an update, remove with '-' & re-add), then Relaunch.")
             } else if onlySilent {
-                return "No audio detected from the active microphone — check Sound Input or click Retry."
+                return vm.localized("No audio detected from the active microphone — check Sound Input or click Retry.")
             } else {
-                return "Microphone access denied — enable MiniSkydive in System Settings → Microphone, then Relaunch."
+                return vm.localized("Microphone access denied — enable MiniSkydive in System Settings → Microphone, then Relaunch.")
             }
         }()
 
@@ -368,21 +370,21 @@ struct FloatingCompanionView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             if micNotDetermined && !needScreen {
-                Button("Allow Mic") {
+                Button(vm.localized("Allow Mic")) {
                     vm.requestMicPermission()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
             } else if onlySilent {
-                Button("Sound") {
+                Button(vm.localized("Sound")) {
                     vm.openSoundInputSettings()
                 }
                 .buttonStyle(MSSecondaryButtonStyle())
-                Button("Retry") {
+                Button(vm.localized("Retry")) {
                     vm.retryMicCapture()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
             } else {
-                Button("Settings") {
+                Button(vm.localized("Settings")) {
                     if needScreen {
                         vm.requestScreenPermission()
                     } else {
@@ -390,7 +392,7 @@ struct FloatingCompanionView: View {
                     }
                 }
                 .buttonStyle(MSSecondaryButtonStyle())
-                Button("Relaunch") {
+                Button(vm.localized("Relaunch")) {
                     vm.relaunchApp()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
@@ -405,7 +407,7 @@ struct FloatingCompanionView: View {
                     .background(Circle().fill(Color.primary.opacity(0.06)))
             }
             .buttonStyle(.plain)
-            .help("Dismiss")
+            .help(vm.localized("Dismiss"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -421,7 +423,7 @@ struct FloatingCompanionView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Circle().fill(accent).frame(width: 6, height: 6)
-                Text(b.isTranscript ? "LIVE VOICE" : "MINISKYDIVE")
+                Text(b.isTranscript ? vm.localized("LIVE VOICE") : "MINISKYDIVE")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(accent)
                 Spacer()
@@ -470,7 +472,7 @@ struct FloatingCompanionView: View {
     private var inkDrawerCard: some View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
-                Toggle("Draw on Screen (⌥D)", isOn: Binding(
+                Toggle(vm.localized("Draw on Screen (⌥D)"), isOn: Binding(
                     get: { vm.overlay.model.drawModeActive },
                     set: { vm.overlay.setDrawMode($0) }
                 ))
@@ -480,8 +482,8 @@ struct FloatingCompanionView: View {
                     get: { vm.overlay.model.inkTool },
                     set: { vm.overlay.setDrawMode(vm.overlay.model.drawModeActive, tool: $0) }
                 )) {
-                    Text("Pen").tag(InkToolKind.pen)
-                    Text("Marker").tag(InkToolKind.marker)
+                    Text(vm.localized("Pen")).tag(InkToolKind.pen)
+                    Text(vm.localized("Marker")).tag(InkToolKind.marker)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
@@ -495,14 +497,14 @@ struct FloatingCompanionView: View {
             }
             Divider()
             HStack(spacing: 10) {
-                Toggle("Captions for Replies", isOn: $vm.routeRepliesToCaptions)
+                Toggle(vm.localized("Captions for Replies"), isOn: $vm.routeRepliesToCaptions)
                     .frame(width: 196)
                 Spacer()
                 Button { vm.overlay.clearInk() } label: {
-                    Label("Clear Ink", systemImage: "eraser")
+                    Label(vm.localized("Clear Ink"), systemImage: "eraser")
                 }
                 .buttonStyle(MSSecondaryButtonStyle())
-                .help("Clear screen ink, labels and captions (Esc)")
+                .help(vm.localized("Clear screen ink, labels and captions (Esc)"))
             }
         }
         .font(.system(size: 12, weight: .medium))
@@ -534,14 +536,14 @@ struct FloatingCompanionView: View {
     private var apiDrawerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("OPEN API CONFIGURATION")
+                Text(vm.localized("OPEN API CONFIGURATION"))
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(MSDesign.indigo)
                 Spacer()
                 if let banner = vm.configBanner {
-                    Text(banner)
+                    Text(vm.localized(banner))
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(banner.hasPrefix("Saved") ? MSDesign.emerald : MSDesign.rose)
+                        .foregroundStyle(vm.configBannerIsSuccess ? MSDesign.emerald : MSDesign.rose)
                 }
                 Button { drawer = .none } label: {
                     Image(systemName: "xmark")
@@ -552,30 +554,67 @@ struct FloatingCompanionView: View {
                 .padding(.leading, 4)
             }
 
+            HStack(spacing: 8) {
+                Button(vm.localized(vm.isImportingCCSwitch ? "Importing…" : "Import from CC Switch")) {
+                    vm.importCCSwitch()
+                }
+                .disabled(vm.isImportingCCSwitch || vm.isSavingConfig)
+                if let message = vm.ccSwitchImportMessage {
+                    Text(vm.localized(message)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                 GridRow {
-                    Text("LLM URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text(vm.localized("API Format")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Picker(vm.localized("API Format"), selection: $vm.llmAPIFormat) {
+                        Text(vm.localized("Chat Completions")).tag("chat_completions")
+                        Text(vm.localized("Responses")).tag("responses")
+                    }
+                    .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                }
+                if vm.llmAPIFormat == "chat_completions" {
+                    GridRow {
+                        Text(vm.localized("Dialect")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Picker(vm.localized("Chat API dialect"), selection: $vm.llmDialect) {
+                            Text(vm.localized("OpenAI-compatible")).tag("openai")
+                            Text(vm.localized("DeepSeek")).tag("deepseek")
+                            Text(vm.localized("Qwen")).tag("qwen4")
+                        }
+                        .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                    }
+                }
+                GridRow {
+                    Text(vm.localized("LLM URL")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     TextField("https://api.example.com/v1", text: $vm.llmBaseURL)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
                 }
                 GridRow {
-                    Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    TextField("your-vision-model", text: $vm.llmModel)
+                    Text(vm.localized("Model")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                    TextField(vm.localized("your-vision-model"), text: $vm.llmModel)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
+                        Menu {
+                            ForEach(vm.suggestedLLMModels, id: \.self) { model in
+                                Button(model) { vm.llmModel = model }
+                            }
+                        } label: { Image(systemName: "chevron.down.circle") }
+                            .menuStyle(.borderlessButton)
+                    }
                 }
                 GridRow {
-                    Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text(vm.localized("LLM Key")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     HStack(spacing: 6) {
-                        SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
+                        SecureField(vm.localized(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-..."), text: $vm.llmTokenInput)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                         if vm.hasSavedLLMToken {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 11))
                                 .foregroundStyle(MSDesign.emerald)
-                            Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                            Button(vm.localized("Clear")) { vm.applyConfig(clearLLMToken: true) }
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                                 .buttonStyle(.plain)
@@ -587,13 +626,13 @@ struct FloatingCompanionView: View {
             Divider().opacity(0.35)
 
             HStack {
-                Text("SPEECH / ASR")
+                Text(vm.localized("SPEECH / ASR"))
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Picker("", selection: $vm.asrMode) {
-                    Text("Built-in Local").tag("local")
-                    Text("Remote API").tag("http")
+                    Text(vm.localized("Built-in Local")).tag("local")
+                    Text(vm.localized("Remote API")).tag("http")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -606,35 +645,35 @@ struct FloatingCompanionView: View {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(MSDesign.emerald)
-                    Text("On-device speech recognition")
+                    Text(vm.localized("On-device speech recognition"))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                     GridRow {
-                        Text("ASR URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Text(vm.localized("ASR URL")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         TextField("https://api.siliconflow.cn/v1/audio/transcriptions", text: $vm.asrEndpoint)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                     }
                     GridRow {
-                        Text("ASR Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Text(vm.localized("ASR Model")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         TextField("FunAudioLLM/SenseVoiceSmall", text: $vm.asrModel)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                     }
                     GridRow {
-                        Text("ASR Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Text(vm.localized("ASR Key")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         HStack(spacing: 6) {
-                            SecureField(vm.hasSavedASRToken ? "Saved (enter to replace)" : "sk-...", text: $vm.asrTokenInput)
+                            SecureField(vm.localized(vm.hasSavedASRToken ? "Saved (enter to replace)" : "sk-..."), text: $vm.asrTokenInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
                             if vm.hasSavedASRToken {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.system(size: 11))
                                     .foregroundStyle(MSDesign.emerald)
-                                Button("Clear") { vm.applyConfig(clearASRToken: true) }
+                                Button(vm.localized("Clear")) { vm.applyConfig(clearASRToken: true) }
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
                                     .buttonStyle(.plain)
@@ -645,14 +684,14 @@ struct FloatingCompanionView: View {
             }
 
             HStack {
-                Button("All Settings...") { drawer = .none; openSettings() }
+                Button(vm.localized("All Settings...")) { drawer = .none; openSettings() }
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).buttonStyle(.plain)
                 Spacer()
-                Button(vm.isSavingConfig ? "Applying…" : "Save & Apply") {
+                Button(vm.localized(vm.isSavingConfig ? "Applying…" : "Save & Apply")) {
                     vm.applyConfig()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
-                .disabled(vm.isSavingConfig)
+                .disabled(vm.isSavingConfig || vm.isImportingCCSwitch)
             }
         }
         .padding(14)
@@ -665,14 +704,14 @@ struct FloatingCompanionView: View {
     private var activityDrawerCard: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text(vm.activeTask != nil ? "ACTIVE TASK" : "RECENT RUNS")
+                Text(vm.localized(vm.activeTask != nil ? "ACTIVE TASK" : "RECENT RUNS"))
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(MSDesign.indigo)
                 Spacer()
-                Button("Full History") { drawer = .none; openHistory() }
+                Button(vm.localized("Full History")) { drawer = .none; openHistory() }
                     .font(.system(size: 11, weight: .medium)).foregroundStyle(MSDesign.indigo).buttonStyle(.plain)
                 Button { NSApp.terminate(nil) } label: {
-                    Text("Quit").font(.system(size: 11, weight: .medium)).foregroundStyle(MSDesign.rose)
+                    Text(vm.localized("Quit")).font(.system(size: 11, weight: .medium)).foregroundStyle(MSDesign.rose)
                 }
                 .buttonStyle(.plain)
                 .padding(.leading, 8)
@@ -691,7 +730,7 @@ struct FloatingCompanionView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .lineLimit(1)
                         Spacer()
-                        Button("Stop") { vm.stopCurrentTask() }
+                        Button(vm.localized("Stop")) { vm.stopCurrentTask() }
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(MSDesign.rose)
                             .buttonStyle(.plain)
@@ -707,7 +746,7 @@ struct FloatingCompanionView: View {
                     }
                 }
             } else if vm.tasks.isEmpty {
-                Text("No runs yet — speak or type below to get started.")
+                Text(vm.localized("No runs yet — speak or type below to get started."))
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             } else {
                 ForEach(vm.tasks.prefix(4)) { t in
@@ -725,7 +764,7 @@ struct FloatingCompanionView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .help("Run again")
+                        .help(vm.localized("Run again"))
                         Text(relativeAge(t.updatedAt))
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -734,7 +773,7 @@ struct FloatingCompanionView: View {
             }
 
             HStack(spacing: 12) {
-                Text("⌃Space Voice · ⌥Space Show/Hide Bar · Esc×2 Pause")
+                Text(vm.localized("⌃Space Voice · ⌥Space Show/Hide Bar · Esc×2 Pause"))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Spacer()

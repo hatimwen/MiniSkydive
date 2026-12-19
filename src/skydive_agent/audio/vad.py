@@ -4,6 +4,7 @@ from __future__ import annotations
 import array
 import importlib.util
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Protocol, runtime_checkable
@@ -135,7 +136,7 @@ def _locate_silero_onnx(explicit_path: str = "") -> Path:
     here = Path(__file__).resolve()
     extra_roots = [
         Path.cwd(),
-        Path.home() / "Library" / "Application Support" / "Skydive-Agent",
+        Path(os.environ.get("SKYDIVE_SUPPORT_DIR", Path.home() / "Library" / "Application Support" / "MiniSkydive-Hatimwen")).expanduser(),
     ]
     for root in [*extra_roots, *here.parents]:
         bundled = root / "models" / "silero_vad.onnx"

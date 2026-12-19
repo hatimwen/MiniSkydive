@@ -5,11 +5,13 @@
 
 [server]
 host = "127.0.0.1"
-port = 8790
+port = 18879
 
 [llm]
+api_format = "chat_completions" # chat_completions | responses
+dialect = "openai" # openai | deepseek | qwen4
 base_url = "http://127.0.0.1:8000/v1"
-model = "your-vision-model"
+model = "gpt-6.1-terra"
 api_key_env = "SKYDIVE_API_TOKEN"
 timeout_s = 60.0
 action_max_tokens = 768
@@ -59,12 +61,12 @@ max_steps_per_task = 36
 fast_burst_max_steps = 12
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
 coord_space = "pixel"
-dry_run = false
+dry_run = true
 post_action_settle_ms = 180
 post_action_fresh_timeout_ms = 400
-auto_capture_screen = true
+auto_capture_screen = false
 # Continuous visual screen-change trigger (audio + vision dual-driven)
-proactive_screen_watch = true
+proactive_screen_watch = false
 watch_min_interval_s = 0.6
 watch_min_change_ratio = 0.03
 watch_post_action_cooldown_s = 0.8
@@ -78,6 +80,6 @@ early_action_on_partial = true
 early_action_min_chars = 3
 early_action_max_per_utterance = 5
 # Slow-model memory interval recall & controlled bash tool
-allow_slow_bash = true
+allow_slow_bash = false
 slow_bash_timeout_s = 30.0
 slow_max_tool_rounds = 12

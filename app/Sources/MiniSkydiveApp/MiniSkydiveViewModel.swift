@@ -26,10 +26,14 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var phase: AgentPhase = .idle
     @Published var phaseLabel: String = "Listening"
     @Published var phaseDetail: String? = nil
-    @Published var liveEnabled: Bool = true
+    @Published var liveEnabled: Bool = false
+    private var requestedLive = false
     @Published var isSpeaking: Bool = false
     @Published var micLevel: Float = 0
     @Published var draftText: String = ""
+    @Published var appLanguage: String {
+        didSet { defaults.set(appLanguage, forKey: "ms.language") }
+    }
     @Published var bubble: LiveBubble? = nil
     @Published var tasks: [TaskRecord] = []
     @Published var activeTask: TaskRecord? = nil
@@ -59,19 +63,52 @@ final class MiniSkydiveViewModel: ObservableObject {
     }
 
     // Vision LLM + ASR API config
-    @Published var llmBaseURL: String = ""
-    @Published var llmModel: String = ""
-    @Published var llmTokenInput: String = ""
+    @Published var llmBaseURL: String = "" {
+        didSet {
+            if !isSyncingBackendConfig { hasSavedLLMToken = !llmCredentialURL.isEmpty && llmCredentialURL == llmBaseURL }
+            markConfigDraftChanged()
+        }
+    }
+    @Published var llmModel: String = "gpt-6.1-terra" { didSet { markConfigDraftChanged() } }
+    @Published var llmAPIFormat: String = "chat_completions" { didSet { markConfigDraftChanged() } }
+    @Published var llmDialect: String = "openai" { didSet { markConfigDraftChanged() } }
+    @Published var llmTokenInput: String = "" { didSet { markConfigDraftChanged() } }
     @Published var hasSavedLLMToken: Bool = false
+    @Published var importedProviderModel: String = ""
+    @Published var isImportingCCSwitch: Bool = false
+    @Published var ccSwitchImportMessage: String? = nil
+    private var ccSwitchImportedURL: String? = nil
+    private var ccSwitchImportedKey: String? = nil
+    private var ccSwitchImportRevision: UInt64 = 0
+    private var llmCredentialURL: String
+    private var asrCredentialURL: String
 
-    @Published var asrMode: String = "local" // "local" | "http"
-    @Published var asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions"
-    @Published var asrModel: String = "FunAudioLLM/SenseVoiceSmall"
-    @Published var asrTokenInput: String = ""
+    @Published var asrMode: String = "local" { didSet { markConfigDraftChanged() } } // "local" | "http"
+    @Published var asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions" {
+        didSet {
+            if !isSyncingBackendConfig { hasSavedASRToken = !asrCredentialURL.isEmpty && asrCredentialURL == asrEndpoint }
+            markConfigDraftChanged()
+        }
+    }
+    @Published var asrModel: String = "FunAudioLLM/SenseVoiceSmall" { didSet { markConfigDraftChanged() } }
+    @Published var asrTokenInput: String = "" { didSet { markConfigDraftChanged() } }
     @Published var hasSavedASRToken: Bool = false
 
     @Published var configBanner: String? = nil
+    @Published var configBannerIsSuccess: Bool = false
     @Published var isSavingConfig: Bool = false
+    private(set) var configDraftDirty = false
+    private var isSyncingBackendConfig = false
+    private var configDraftRevision: UInt64 = 0
+
+    private func markConfigDraftChanged() {
+        if !isSyncingBackendConfig {
+            configDraftDirty = true
+            configDraftRevision &+= 1
+        }
+    }
+
+    private var usesLocalBackend: Bool { BrainLauncher.isLocalURL(parsedWSURL) }
 
     // Multi-device target (macOS Desktop vs Android Phone via ADB)
     @Published var deviceTarget: String = "auto"
@@ -97,16 +134,25 @@ final class MiniSkydiveViewModel: ObservableObject {
     init() {
         let savedWS = defaults.string(forKey: "ms.brainWSURL") ?? MiniSkydiveConstants.defaultBrainWSURL
         self.brainWSURL = savedWS
-        self.driveMode = defaults.object(forKey: "ms.driveMode") == nil ? true : defaults.bool(forKey: "ms.driveMode")
+        self.appLanguage = defaults.string(forKey: "ms.language") ?? "zh-Hans"
+        self.driveMode = defaults.bool(forKey: "ms.driveMode")
         self.letModelSeeOwnWindow = defaults.bool(forKey: "ms.seeOwnWindow")
         self.routeRepliesToCaptions = defaults.bool(forKey: "ms.routeCaptions")
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
-        self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
+        self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? "gpt-6.1-terra"
+        self.llmAPIFormat = defaults.string(forKey: "ms.saved.llmAPIFormat") ?? "chat_completions"
+        self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "openai"
+        self.importedProviderModel = defaults.string(forKey: "ms.saved.importedProviderModel") ?? ""
+        self.llmCredentialURL = defaults.string(forKey: "ms.saved.llmCredentialURL") ?? ""
         self.asrMode = defaults.string(forKey: "ms.saved.asrMode") ?? "local"
         self.asrEndpoint = defaults.string(forKey: "ms.saved.asrEndpoint") ?? "https://api.siliconflow.cn/v1/audio/transcriptions"
         self.asrModel = defaults.string(forKey: "ms.saved.asrModel") ?? "FunAudioLLM/SenseVoiceSmall"
-        self.hasSavedLLMToken = KeychainStore.load(account: llmKeyAccount) != nil
-        self.hasSavedASRToken = KeychainStore.load(account: asrKeyAccount) != nil
+        self.asrCredentialURL = defaults.string(forKey: "ms.saved.asrCredentialURL")
+            ?? defaults.string(forKey: "ms.saved.asrEndpoint") ?? ""
+        self.hasSavedLLMToken = !self.llmCredentialURL.isEmpty
+            && (try? KeychainStore.load(account: KeychainStore.account(llmKeyAccount, endpoint: self.llmCredentialURL))) != nil
+        self.hasSavedASRToken = !self.asrCredentialURL.isEmpty
+            && (try? KeychainStore.load(account: KeychainStore.account(asrKeyAccount, endpoint: self.asrCredentialURL))) != nil
 
         let url = URL(string: savedWS) ?? URL(string: MiniSkydiveConstants.defaultBrainWSURL)!
         self.session = SkydiveSessionClient(wsURL: url)
@@ -151,7 +197,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.refreshPermissions()
-                    if granted && self.liveEnabled && self.connection == .connected && !self.session.micCapture.isRunning {
+                    if granted && self.requestedLive && self.liveEnabled && self.connection == .connected && !self.session.micCapture.isRunning {
                         self.session.micCapture.start()
                     }
                 }
@@ -174,11 +220,18 @@ final class MiniSkydiveViewModel: ObservableObject {
         connectionNote = "Starting local runtime..."
 
         var env: [String: String] = [:]
-        if let savedURL = defaults.string(forKey: "ms.saved.llmBaseURL"), !savedURL.isEmpty {
+        let savedURL = defaults.string(forKey: "ms.saved.llmBaseURL")
+        if let savedURL, !savedURL.isEmpty {
             env["SKYDIVE_API_BASE_URL"] = savedURL
         }
         if let savedModel = defaults.string(forKey: "ms.saved.llmModel"), !savedModel.isEmpty {
             env["SKYDIVE_MODEL"] = savedModel
+        }
+        if let savedAPIFormat = defaults.string(forKey: "ms.saved.llmAPIFormat"), !savedAPIFormat.isEmpty {
+            env["SKYDIVE_API_FORMAT"] = savedAPIFormat
+        }
+        if let savedDialect = defaults.string(forKey: "ms.saved.llmDialect"), !savedDialect.isEmpty {
+            env["SKYDIVE_API_DIALECT"] = savedDialect
         }
         if let savedASRMode = defaults.string(forKey: "ms.saved.asrMode"), !savedASRMode.isEmpty {
             env["SKYDIVE_ASR_MODE"] = savedASRMode
@@ -189,11 +242,21 @@ final class MiniSkydiveViewModel: ObservableObject {
         if let savedASRModel = defaults.string(forKey: "ms.saved.asrModel"), !savedASRModel.isEmpty {
             env["SKYDIVE_ASR_MODEL"] = savedASRModel
         }
-        if let llmTok = KeychainStore.load(account: llmKeyAccount) {
-            env["SKYDIVE_API_TOKEN"] = llmTok
+        if usesLocalBackend, let llmTok = try? KeychainStore.load(account: KeychainStore.account(llmKeyAccount, endpoint: llmCredentialURL)) {
+            let storedURL = defaults.string(forKey: "ms.saved.llmCredentialURL")
+            let credentialURL = storedURL ?? defaults.string(forKey: "ms.saved.llmBaseURL")
+            let targetURL = env["SKYDIVE_API_BASE_URL"] ?? ""
+            if let credentialURL, !credentialURL.isEmpty, credentialURL == targetURL {
+                env["SKYDIVE_API_TOKEN"] = llmTok
+            }
         }
-        if let asrTok = KeychainStore.load(account: asrKeyAccount) {
-            env["SKYDIVE_ASR_TOKEN"] = asrTok
+        let savedASRCredentialURL = defaults.string(forKey: "ms.saved.asrCredentialURL")
+        if usesLocalBackend, let asrTok = try? KeychainStore.load(account: KeychainStore.account(asrKeyAccount, endpoint: asrCredentialURL)) {
+            let credentialURL = savedASRCredentialURL ?? defaults.string(forKey: "ms.saved.asrEndpoint")
+            let targetURL = env["SKYDIVE_ASR_URL"] ?? ""
+            if let credentialURL, !credentialURL.isEmpty, credentialURL == targetURL {
+                env["SKYDIVE_ASR_TOKEN"] = asrTok
+            }
         }
 
         Task {
@@ -223,13 +286,28 @@ final class MiniSkydiveViewModel: ObservableObject {
     func syncConfigFromBackend() async {
         Task { await syncDeviceFromBackend(scanADB: false) }
         guard let cfg = await SkydiveSessionClient.fetchRuntimeConfig(wsURL: parsedWSURL) else { return }
+        guard !configDraftDirty else { return }
+        isSyncingBackendConfig = true
+        defer { isSyncingBackendConfig = false }
         llmBaseURL = cfg.llmBaseURL
         llmModel = cfg.llmModel
-        hasSavedLLMToken = cfg.llmHasToken || (KeychainStore.load(account: llmKeyAccount) != nil)
+        llmAPIFormat = cfg.llmAPIFormat
+        llmDialect = cfg.llmDialect
+        let llmCredentialAccount = KeychainStore.account(llmKeyAccount, endpoint: cfg.llmBaseURL)
+        if cfg.llmHasToken, (try? KeychainStore.load(account: llmCredentialAccount)) == nil {
+            llmCredentialURL = cfg.llmBaseURL
+            defaults.set(cfg.llmBaseURL, forKey: "ms.saved.llmCredentialURL")
+        }
+        hasSavedLLMToken = cfg.llmHasToken || ((try? KeychainStore.load(account: llmCredentialAccount)) != nil)
         asrMode = cfg.asrMode
         asrEndpoint = cfg.asrEndpoint
         asrModel = cfg.asrModel
-        hasSavedASRToken = cfg.asrHasToken || (KeychainStore.load(account: asrKeyAccount) != nil)
+        let asrCredentialAccount = KeychainStore.account(asrKeyAccount, endpoint: cfg.asrEndpoint)
+        if cfg.asrHasToken, (try? KeychainStore.load(account: asrCredentialAccount)) == nil {
+            asrCredentialURL = cfg.asrEndpoint
+            defaults.set(cfg.asrEndpoint, forKey: "ms.saved.asrCredentialURL")
+        }
+        hasSavedASRToken = cfg.asrHasToken || ((try? KeychainStore.load(account: asrCredentialAccount)) != nil)
     }
 
     private var backendHTTPBase: URL {
@@ -237,7 +315,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         comps.scheme = (comps.scheme == "wss") ? "https" : "http"
         comps.path = ""
         comps.query = nil
-        return comps.url ?? URL(string: "http://127.0.0.1:8790")!
+        return comps.url ?? URL(string: MiniSkydiveConstants.defaultBrainHTTPURL)!
     }
 
     func syncDeviceFromBackend(scanADB: Bool = false) async {
@@ -274,6 +352,103 @@ final class MiniSkydiveViewModel: ObservableObject {
         }
     }
 
+    var localizedSettingsTitle: String { appLanguage == "zh-Hans" ? "MiniSkydive 设置" : "MiniSkydive Settings" }
+
+    func localized(_ english: String) -> String {
+        guard appLanguage == "zh-Hans" else { return english }
+        if english.hasPrefix("Session Runs (") {
+            return "会话任务（" + english.dropFirst("Session Runs (".count)
+        }
+        return Self.chineseUI[english] ?? english
+    }
+
+    private static let chineseUI: [String: String] = [
+        "API & Model": "接口与模型", "General": "常规", "Permissions": "权限", "Shortcuts": "快捷键",
+        "Vision Reasoning LLM (OpenAI-Compatible)": "视觉推理模型（兼容 OpenAI）",
+        "API Format": "接口格式", "Chat Completions": "Chat Completions", "Responses": "Responses",
+        "Chat API dialect": "Chat 接口方言", "Standard OpenAI compatible": "标准 OpenAI 兼容",
+        "DeepSeek compatible": "DeepSeek 兼容", "DeepSeek": "DeepSeek", "Qwen compatible": "Qwen 兼容",
+        "Qwen": "Qwen", "OpenAI-compatible": "兼容 OpenAI", "API requests use Responses format and ignore Chat Completions dialect options.": "当前使用 Responses 格式，Chat Completions 方言选项不会生效。",
+        "API Base URL": "API 基础地址", "Vision Model": "视觉模型", "Saved (enter to replace)": "已保存（输入新密钥以替换）",
+        "API Key (sk-...)": "API 密钥（sk-...）", "API Key": "API 密钥", "Clear": "清除",
+        "Speech Recognition": "语音识别", "Engine": "引擎", "Local": "本地",
+        "Custom API": "自定义 API", "On-device speech recognition — works offline with no API key required.": "在设备本地识别语音，可离线使用且无需 API 密钥。",
+        "ASR Endpoint": "语音识别接口地址", "ASR Model": "语音识别模型", "Applying…": "正在应用…", "Save & Apply": "保存并应用",
+        "Runtime Connection": "运行服务连接", "Backend WebSocket URL": "后端 WebSocket 地址",
+        "Reconnect": "重新连接", "Control Target (Desktop & Phone)": "控制目标（桌面与手机）", "Target Device": "目标设备",
+        "macOS Desktop": "macOS 桌面", "Android Phone (ADB)": "Android 手机（ADB）",
+        "ADB Serial (blank = auto first USB/Wi-Fi phone)": "ADB 序列号（留空则自动选择首台 USB/Wi-Fi 手机）",
+        "Refresh ADB": "刷新 ADB 设备", "Open Live Phone Mirror": "打开手机实时镜像",
+        "Connect an Android phone with USB Debugging enabled (or `adb connect <ip>:5555`). Speak into your Mac mic to control the phone.": "连接已开启 USB 调试的 Android 手机（或运行 `adb connect <ip>:5555`），然后对着 Mac 麦克风说话来控制手机。",
+        "Behavior": "行为", "Allow desktop control (Drive mode)": "允许控制桌面（实控模式）",
+        "New installs start in Dry Run with voice, microphone, and screen capture paused. Turn these controls on after reviewing the API endpoint and permissions.": "首次使用默认处于预演模式，语音、麦克风和屏幕采集均已暂停。检查 API 地址和系统权限后，再开启相应功能。",
+        "Route short replies & transcripts to bottom captions": "将简短回复和转写显示为屏幕底部字幕",
+        "Let model see MiniSkydive's own windows": "允许模型看到 MiniSkydive 自身窗口",
+        "macOS Privacy & Security": "macOS 隐私与安全", "Screen Recording": "屏幕录制", "Accessibility": "辅助功能", "Microphone": "麦克风",
+        "Required for live vision context and proactive screen watch.": "用于实时屏幕理解和主动观察。",
+        "Required to click, type, scroll, and execute shortcuts on macOS.": "用于在 macOS 上点击、输入、滚动和执行快捷键。",
+        "Required for 7×24 real-time streaming voice input.": "用于持续实时语音输入。", "Refresh Status": "刷新状态", "Relaunch App": "重新启动应用",
+        "Tip: After replacing MiniSkydive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select MiniSkydive, click '−' to remove it, then '+' to re-add it.": "提示：更新 MiniSkydive 后，如果系统设置中的权限已开启但应用未识别，请选中 MiniSkydive，点击“−”移除后再点击“+”添加。",
+        "Granted": "已授权", "Grant…": "前往授权…", "Global Shortcuts": "全局快捷键",
+        "Mute / resume 7×24 live voice listening": "暂停或恢复持续语音监听", "Show or hide the Floating Companion Bar": "显示或隐藏悬浮栏",
+        "Toggle interactive Metal screen drawing mode": "切换 Metal 屏幕绘图模式", "Clear screen ink / stop the current task": "清除屏幕标记或停止当前任务",
+        "Pause 7×24 voice & screen watch immediately": "立即暂停语音和屏幕观察",
+        "Ask MiniSkydive…": "询问 MiniSkydive…", "Ask MiniSkydive, or just speak…": "输入问题或直接说话…",
+        "Stop": "停止", "Stop current action (Esc)": "停止当前操作（Esc）",
+        "Click to pause 24/7 voice & vision (⌃Space)": "点击暂停持续语音和视觉（⌃Space）",
+        "Click to start 24/7 voice & vision (⌃Space)": "点击开始持续语音和视觉（⌃Space）",
+        "Screen ink and captions (⌥D to draw)": "屏幕标记与字幕（⌥D 开始绘图）", "API URL, Model & Token": "API 地址、模型和密钥",
+        "Active & Recent Runs": "当前任务与最近记录", "Settings": "设置",
+        "Microphone access required for live voice control.": "实时语音控制需要麦克风权限。",
+        "Screen Recording required — enable MiniSkydive in System Settings (after an update, remove with '-' & re-add), then Relaunch.": "需要屏幕录制权限。请在系统设置中启用 MiniSkydive（更新后可先移除再重新添加），然后重新启动应用。",
+        "No audio detected from the active microphone — check Sound Input or click Retry.": "当前麦克风没有检测到声音，请检查声音输入设备或点击“重试”。",
+        "Microphone access denied — enable MiniSkydive in System Settings → Microphone, then Relaunch.": "麦克风权限未授予。请在系统设置的“麦克风”中启用 MiniSkydive，然后重新启动应用。",
+        "Allow Mic": "允许麦克风", "Sound": "声音", "Retry": "重试", "Relaunch": "重新启动", "Dismiss": "关闭",
+        "LIVE VOICE": "实时语音", "MINISKYDIVE": "MINISKYDIVE", "Draw on Screen (⌥D)": "在屏幕上绘图（⌥D）",
+        "Tool": "工具", "Pen": "画笔", "Marker": "荧光笔", "Captions for Replies": "将回复显示为字幕",
+        "Clear Ink": "清除标记", "Clear screen ink, labels and captions (Esc)": "清除屏幕标记、标签和字幕（Esc）",
+        "OPEN API CONFIGURATION": "打开 API 配置", "LLM URL": "模型 API 地址", "Dialect": "方言", "Model": "模型",
+        "LLM Key": "模型 API 密钥", "SPEECH / ASR": "语音识别 / ASR", "Built-in Local": "内置本地识别",
+        "Remote API": "远程 API", "On-device speech recognition": "设备本地语音识别", "ASR URL": "语音识别 API 地址",
+        "ASR Key": "语音识别 API 密钥", "All Settings...": "全部设置…", "ACTIVE TASK": "正在运行",
+        "RECENT RUNS": "最近任务", "Full History": "完整历史", "Quit": "退出",
+        "No runs yet — speak or type below to get started.": "暂无任务。请在下方输入内容或直接说话。", "Run again": "再次运行",
+        "⌃Space Voice · ⌥Space Show/Hide Bar · Esc×2 Pause": "⌃Space 语音 · ⌥Space 显示/隐藏悬浮栏 · 连按 Esc 两次暂停",
+        "OFFLINE": "离线", "SYNC": "连接中", "RETRY": "重试连接", "HEARING": "正在聆听",
+        "PAUSED": "已暂停", "LISTENING": "聆听中", "LIVE": "实时运行", "ACTION": "执行中",
+        "plan": "规划中", "think": "思考中", "search": "搜索中", "recall": "检索中", "tool": "工具运行中", "bash": "命令运行中",
+        "active": "进行中", "done": "已完成", "error": "出错", "cancelled": "已取消",
+        "Importing…": "正在导入…", "Import from CC Switch": "从 CC Switch 导入",
+        "Language": "语言", "中文": "中文", "English": "English",
+        "Imported. Choose a model, then save.": "已导入。选择模型后保存。",
+        "Imported. Default model is gpt-6.1-terra. Original model is available in the list.": "已导入。默认模型为 gpt-6.1-terra，原模型可从列表选择。",
+        "Could not read the local CC Switch database.": "无法读取本机 CC Switch 数据库。",
+        "Check the URL, model and API type in CC Switch.": "请检查 CC Switch 中的地址、模型和接口类型。",
+        "API URL changed after import. Check that the key matches this URL.": "导入后 API 地址已更改，请确认密钥与该地址匹配。",
+        "Use HTTPS, or HTTP on localhost, 127.0.0.1, or ::1.": "请使用 HTTPS，或 localhost、127.0.0.1、::1 上的 HTTP 地址。",
+        "Check the model, API format, and API keys.": "请检查模型、接口格式和 API 密钥。",
+        "Use a secure WSS backend, or a local WS backend, before sending API keys.": "发送 API 密钥前，请使用安全的 WSS 后端或本机 WS 后端。",
+        "Runtime updated, but the token could not be stored in Keychain.": "运行服务已更新，但无法将密钥保存到钥匙串。",
+        "Saved & applied": "已保存并应用",
+        "Backend values did not match the submitted settings. Please review and save again.": "后端返回的配置与提交值不符。请检查配置后重新保存。",
+        "Credentials are sent only to the local MiniSkydive backend.": "凭据仅发送至本机 MiniSkydive 后端。",
+        "Saved the previous values. Review your current edits and save again.": "已保存之前的配置。请检查当前修改后重新保存。",
+        "Save failed. Check the backend connection and settings.": "保存失败，请检查后端连接和设置。",
+        "Use the local MiniSkydive backend to keep credentials in the system Keychain.": "请连接本机 MiniSkydive 后端，将凭据保存在系统钥匙串。",
+        "Select a Codex provider in CC Switch first.": "请先在 CC Switch 中选择 Codex 服务商。",
+        "The selected provider has no API key.": "选中的服务商没有 API 密钥。",
+        "Python runtime unavailable. Install MiniSkydive first.": "Python 运行环境不可用。请先安装 MiniSkydive。",
+        "Quit MiniSkydive": "退出 MiniSkydive",
+        "Connection closed": "连接已关闭",
+        "Inactive": "未启用", "Starting local runtime...": "正在启动本机运行服务…",
+        "Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here.": "在悬浮栏中说话或输入请求后，实时任务、记忆检索、脚本运行和执行记录会显示在这里。",
+        "Run Again": "再次运行", "Settings…": "设置…", "Edit": "编辑", "Undo": "撤销", "Redo": "重做",
+        "Cut": "剪切", "Copy": "拷贝", "Paste": "粘贴", "Select All": "全选",
+        "Show / Hide Floating Bar (⌥Space)": "显示/隐藏悬浮栏（⌥Space）", "Toggle Live Voice (⌃Space)": "切换实时语音（⌃Space）",
+        "Settings & API…": "设置与 API…", "Task History…": "任务历史…",
+        "MiniSkydive Task History": "MiniSkydive 任务历史"
+    ]
+
     func openPhoneConsole() {
         let url = backendHTTPBase.appendingPathComponent("console")
         NSWorkspace.shared.open(url)
@@ -288,71 +463,227 @@ final class MiniSkydiveViewModel: ObservableObject {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    var suggestedLLMModels: [String] {
+        var values = ["gpt-6.1-terra"]
+        if !importedProviderModel.isEmpty { values.append(importedProviderModel) }
+        if !llmModel.isEmpty { values.append(llmModel) }
+        var unique: [String] = []
+        for value in values where !unique.contains(value) { unique.append(value) }
+        return unique
+    }
+
+    private static func validEndpoint(_ raw: String) -> Bool {
+        guard let c = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = c.scheme?.lowercased(), let host = c.host?.lowercased(),
+              !host.isEmpty, c.user == nil, c.password == nil, c.query == nil, c.fragment == nil,
+              !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
+        guard let endpoint = c.url else { return false }
+        return scheme == "https" || (scheme == "http" && BrainLauncher.isLocalURL(endpoint))
+    }
+
+    func importCCSwitch() {
+        guard !isImportingCCSwitch, !isSavingConfig else { return }
+        isImportingCCSwitch = true
+        ccSwitchImportRevision &+= 1
+        let importRevision = ccSwitchImportRevision
+        let draftRevision = configDraftRevision
+        ccSwitchImportMessage = nil
+        Task {
+            defer { isImportingCCSwitch = false }
+            do {
+                let imported = try await Task.detached { try CCSwitchImport.current() }.value
+                guard importRevision == ccSwitchImportRevision,
+                      draftRevision == configDraftRevision else { return }
+                llmBaseURL = Self.sanitizeASCIIIdentifier(imported.baseURL)
+                ccSwitchImportedURL = llmBaseURL
+                ccSwitchImportedKey = imported.apiKey
+                llmAPIFormat = imported.wireAPI
+                llmDialect = "openai"
+                importedProviderModel = Self.sanitizeASCIIIdentifier(imported.providerModel)
+                llmModel = "gpt-6.1-terra"
+                llmTokenInput = imported.apiKey
+                ccSwitchImportMessage = imported.providerModel.isEmpty
+                    ? "Imported. Choose a model, then save."
+                    : "Imported. Default model is gpt-6.1-terra. Original model is available in the list."
+            } catch let error as CCSwitchImport.ImportError {
+                guard importRevision == ccSwitchImportRevision else { return }
+                ccSwitchImportMessage = error.message
+            } catch {
+                guard importRevision == ccSwitchImportRevision else { return }
+                ccSwitchImportMessage = "Could not read the local CC Switch database."
+            }
+        }
+    }
+
     func applyConfig(clearLLMToken: Bool = false, clearASRToken: Bool = false) {
+        guard !isSavingConfig, !isImportingCCSwitch else { return }
+        configBannerIsSuccess = false
         llmBaseURL = Self.sanitizeASCIIIdentifier(llmBaseURL)
         llmModel = Self.sanitizeASCIIIdentifier(llmModel)
         asrEndpoint = Self.sanitizeASCIIIdentifier(asrEndpoint)
         asrModel = Self.sanitizeASCIIIdentifier(asrModel)
+        if let importedURL = ccSwitchImportedURL, importedURL != llmBaseURL {
+            if llmTokenInput == ccSwitchImportedKey {
+                llmTokenInput = ""
+            }
+            ccSwitchImportedURL = nil
+            ccSwitchImportedKey = nil
+            ccSwitchImportMessage = "API URL changed after import. Check that the key matches this URL."
+        }
         let newLLMTok = Self.sanitizeASCIIIdentifier(llmTokenInput)
         let newASRTok = Self.sanitizeASCIIIdentifier(asrTokenInput)
 
-        if clearLLMToken {
-            KeychainStore.delete(account: llmKeyAccount)
-            llmTokenInput = ""
-            hasSavedLLMToken = false
-        } else if !newLLMTok.isEmpty {
-            KeychainStore.save(account: llmKeyAccount, secret: newLLMTok)
-            llmTokenInput = ""
-            hasSavedLLMToken = true
+        guard Self.validEndpoint(llmBaseURL), (asrMode != "http" || Self.validEndpoint(asrEndpoint)) else {
+            configBanner = "Use HTTPS, or HTTP on localhost, 127.0.0.1, or ::1."
+            return
+        }
+        guard llmAPIFormat == "responses" || llmAPIFormat == "chat_completions",
+              ["openai", "deepseek", "qwen4"].contains(llmDialect), !llmModel.isEmpty,
+              !newLLMTok.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !newASRTok.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            configBanner = "Check the model, API format, and API keys."
+            return
+        }
+        guard let backendComponents = URLComponents(string: brainWSURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              backendComponents.user == nil, backendComponents.password == nil,
+              backendComponents.query == nil, backendComponents.fragment == nil,
+              !brainWSURL.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let backendURL = backendComponents.url,
+              let backendScheme = backendComponents.scheme?.lowercased(),
+              backendScheme == "wss" || (backendScheme == "ws" && BrainLauncher.isLocalURL(parsedWSURL)) else {
+            configBanner = "Use a secure WSS backend, or a local WS backend, before sending API keys."
+            return
+        }
+        guard BrainLauncher.isLocalURL(backendURL) else {
+            configBanner = "Use the local MiniSkydive backend to keep credentials in the system Keychain."
+            return
         }
 
-        if clearASRToken {
-            KeychainStore.delete(account: asrKeyAccount)
-            asrTokenInput = ""
-            hasSavedASRToken = false
-        } else if !newASRTok.isEmpty {
-            KeychainStore.save(account: asrKeyAccount, secret: newASRTok)
-            asrTokenInput = ""
-            hasSavedASRToken = true
-        }
+        let effectiveClearLLMToken = clearLLMToken
+        let effectiveClearASRToken = clearASRToken
+        let existingLLMToken: String? = {
+            guard usesLocalBackend, !effectiveClearLLMToken else { return nil }
+            return try? KeychainStore.load(account: KeychainStore.account(llmKeyAccount, endpoint: llmBaseURL))
+        }()
+        let existingASRToken: String? = {
+            guard usesLocalBackend, !effectiveClearASRToken else { return nil }
+            return try? KeychainStore.load(account: KeychainStore.account(asrKeyAccount, endpoint: asrEndpoint))
+        }()
 
         isSavingConfig = true
         configBanner = nil
 
-        let effectiveLLMTok: String? = clearLLMToken ? nil : (newLLMTok.isEmpty ? nil : newLLMTok)
-        let effectiveASRTok: String? = clearASRToken ? nil : (newASRTok.isEmpty ? nil : newASRTok)
+        let effectiveLLMTok: String? = effectiveClearLLMToken ? nil : (newLLMTok.isEmpty ? existingLLMToken : newLLMTok)
+        let effectiveASRTok: String? = effectiveClearASRToken ? nil : (newASRTok.isEmpty ? existingASRToken : newASRTok)
+        guard usesLocalBackend || (newLLMTok.isEmpty && newASRTok.isEmpty) else {
+            isSavingConfig = false
+            configBanner = "Credentials are sent only to the local MiniSkydive backend."
+            return
+        }
+        let targetWSURL = backendURL
+        let targetLLMAccount = KeychainStore.account(llmKeyAccount, endpoint: llmBaseURL)
+        let targetASRAccount = KeychainStore.account(asrKeyAccount, endpoint: asrEndpoint)
+        let savedLLMBaseURL = llmBaseURL
+        let savedLLMModel = llmModel
+        let savedAPIFormat = llmAPIFormat
+        let savedDialect = llmDialect
+        let savedASRMode = asrMode
+        let savedASREndpoint = asrEndpoint
+        let savedASRModel = asrModel
+        let savedImportedModel = importedProviderModel
+        let saveRevision = configDraftRevision
 
         Task {
             let result = await SkydiveSessionClient.postRuntimeConfig(
-                wsURL: parsedWSURL,
-                llmBaseURL: llmBaseURL,
-                llmModel: llmModel,
+                wsURL: targetWSURL,
+                llmBaseURL: savedLLMBaseURL,
+                llmModel: savedLLMModel,
+                llmAPIFormat: savedAPIFormat,
+                llmDialect: savedDialect,
                 llmToken: effectiveLLMTok,
-                clearLLMToken: clearLLMToken,
-                asrMode: asrMode,
-                asrEndpoint: asrEndpoint,
-                asrModel: asrModel,
+                clearLLMToken: effectiveClearLLMToken,
+                asrMode: savedASRMode,
+                asrEndpoint: savedASREndpoint,
+                asrModel: savedASRModel,
                 asrToken: effectiveASRTok,
-                clearASRToken: clearASRToken
+                clearASRToken: effectiveClearASRToken
             )
             self.isSavingConfig = false
             switch result {
             case .success(let updated):
-                self.llmBaseURL = updated.llmBaseURL
-                self.llmModel = updated.llmModel
-                self.asrMode = updated.asrMode
-                self.asrEndpoint = updated.asrEndpoint
-                self.asrModel = updated.asrModel
-                self.hasSavedLLMToken = updated.llmHasToken
-                self.hasSavedASRToken = updated.asrHasToken
+                let normalizeURL: (String) -> String = {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                }
+                guard normalizeURL(updated.llmBaseURL) == normalizeURL(savedLLMBaseURL),
+                      updated.llmModel == savedLLMModel,
+                      updated.llmAPIFormat == savedAPIFormat,
+                      updated.llmDialect == savedDialect,
+                      updated.asrMode == savedASRMode,
+                      updated.asrEndpoint == savedASREndpoint,
+                      updated.asrModel == savedASRModel,
+                      updated.llmHasToken == (effectiveClearLLMToken ? false : effectiveLLMTok != nil),
+                      updated.asrHasToken == (effectiveClearASRToken ? false : effectiveASRTok != nil) else {
+                    self.configBanner = "Backend values did not match the submitted settings. Please review and save again."
+                    return
+                }
+                do {
+                    if effectiveClearLLMToken {
+                        try KeychainStore.delete(account: targetLLMAccount)
+                        self.defaults.removeObject(forKey: "ms.saved.llmCredentialURL")
+                    } else if let token = effectiveLLMTok {
+                        try KeychainStore.save(account: targetLLMAccount, secret: token)
+                        self.defaults.set(savedLLMBaseURL, forKey: "ms.saved.llmCredentialURL")
+                    }
+                    if effectiveClearASRToken {
+                        try KeychainStore.delete(account: targetASRAccount)
+                        self.defaults.removeObject(forKey: "ms.saved.asrCredentialURL")
+                    } else if let token = effectiveASRTok {
+                        try KeychainStore.save(account: targetASRAccount, secret: token)
+                        self.defaults.set(savedASREndpoint, forKey: "ms.saved.asrCredentialURL")
+                    }
+                } catch {
+                    self.configBanner = "Runtime updated, but the token could not be stored in Keychain."
+                    return
+                }
                 self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmBaseURL")
                 self.defaults.set(updated.llmModel, forKey: "ms.saved.llmModel")
+                self.defaults.set(updated.llmAPIFormat, forKey: "ms.saved.llmAPIFormat")
+                self.defaults.set(updated.llmDialect, forKey: "ms.saved.llmDialect")
+                self.defaults.set(savedImportedModel, forKey: "ms.saved.importedProviderModel")
                 self.defaults.set(updated.asrMode, forKey: "ms.saved.asrMode")
                 self.defaults.set(updated.asrEndpoint, forKey: "ms.saved.asrEndpoint")
                 self.defaults.set(updated.asrModel, forKey: "ms.saved.asrModel")
-                self.configBanner = "Saved & applied"
-            case .failure(let err):
-                self.configBanner = "Save failed: \(err.localizedDescription)"
+                if updated.llmHasToken { self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmCredentialURL") }
+                else { self.defaults.removeObject(forKey: "ms.saved.llmCredentialURL") }
+                if updated.asrHasToken { self.defaults.set(updated.asrEndpoint, forKey: "ms.saved.asrCredentialURL") }
+                else { self.defaults.removeObject(forKey: "ms.saved.asrCredentialURL") }
+                if self.configDraftRevision == saveRevision {
+                    self.isSyncingBackendConfig = true
+                    self.llmBaseURL = updated.llmBaseURL
+                    self.llmModel = updated.llmModel
+                    self.llmAPIFormat = updated.llmAPIFormat
+                    self.llmDialect = updated.llmDialect
+                    self.asrMode = updated.asrMode
+                    self.asrEndpoint = updated.asrEndpoint
+                    self.asrModel = updated.asrModel
+                    self.hasSavedLLMToken = updated.llmHasToken
+                    self.hasSavedASRToken = updated.asrHasToken
+                    self.llmCredentialURL = updated.llmHasToken ? updated.llmBaseURL : ""
+                    self.asrCredentialURL = updated.asrHasToken ? updated.asrEndpoint : ""
+                    self.configDraftDirty = false
+                    self.configBanner = "Saved & applied"
+                    self.configBannerIsSuccess = true
+                    self.llmTokenInput = ""
+                    self.asrTokenInput = ""
+                    self.ccSwitchImportedURL = nil
+                    self.ccSwitchImportedKey = nil
+                    self.isSyncingBackendConfig = false
+                } else {
+                    self.configBanner = "Saved the previous values. Review your current edits and save again."
+                }
+            case .failure:
+                self.configBanner = "Save failed. Check the backend connection and settings."
             }
         }
     }
@@ -362,11 +693,14 @@ final class MiniSkydiveViewModel: ObservableObject {
     }
 
     func setLive(_ enabled: Bool) {
+        requestedLive = enabled
         liveEnabled = enabled
         session.setLive(enabled)
         if !enabled {
             isSpeaking = false
             micLevel = 0
+            session.micCapture.stop()
+            Task { await session.screenCapture.stop() }
         }
     }
 
@@ -380,8 +714,8 @@ final class MiniSkydiveViewModel: ObservableObject {
     func stopCurrentTask(scope: String = "user") {
         session.sendStop(scope: scope)
         if scope == "escape" {
-            liveEnabled = false
-            isSpeaking = false
+            requestedLive = false
+            setLive(false)
         }
     }
 
@@ -445,7 +779,7 @@ final class MiniSkydiveViewModel: ObservableObject {
 
         // Only auto-start ScreenCaptureKit when preflight says authorized AND it did not already fail with TCC -3801,
         // so macOS never repeatedly pops the system Screen Recording modal while the user is opening System Settings.
-        if hasScreenPermission && !session.screenCapture.permissionDenied && !session.screenCapture.isCapturing &&
+        if liveEnabled && hasScreenPermission && !session.screenCapture.permissionDenied && !session.screenCapture.isCapturing &&
             Date().timeIntervalSince(lastScreenRetryAt) >= 4.0 {
             lastScreenRetryAt = Date()
             Task {
@@ -533,6 +867,9 @@ final class MiniSkydiveViewModel: ObservableObject {
                 if self.overlay.handlesEscape && !isDouble {
                     self.overlay.clearInk()
                 }
+                if isDouble {
+                    self.setLive(false)
+                }
                 if self.activeTask != nil || self.phase == .working || isDouble {
                     self.stopCurrentTask(scope: isDouble ? "escape" : "user")
                 }
@@ -562,6 +899,10 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
         Task { @MainActor in
             self.connection = status
             self.connectionNote = (status == .connected) ? nil : detail
+            if status != .connected {
+                self.session.micCapture.stop()
+                await self.session.screenCapture.stop()
+            }
             if status == .connected {
                 await self.syncConfigFromBackend()
             }
@@ -578,8 +919,8 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
 
     nonisolated func sessionDidChangeLiveState(_ on: Bool, provider: String?) {
         Task { @MainActor in
-            self.liveEnabled = on
             if !on {
+                self.liveEnabled = false
                 self.isSpeaking = false
                 self.micLevel = 0
             }
